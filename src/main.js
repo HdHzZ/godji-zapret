@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell, net, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, net, screen, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const https = require('https');
@@ -6,6 +6,7 @@ const http = require('http');
 const os = require('os');
 const { spawn, exec, execFile } = require('child_process');
 const extractZip = require('extract-zip');
+const {ENGINE_NAMES, inspectCore, findCoreRoot, buildHiddenStrategy} = require('./core-layout');
 
 // Opaque windows use the compositor. Opt in only for a broken GPU driver.
 if (process.env.GODJI_SOFTWARE_RENDERING === '1') app.disableHardwareAcceleration();
@@ -21,8 +22,12 @@ try { app.setPath('userData', userDataPath); } catch (e) { console.warn('setPath
 // ==========================================
 const isDev = !app.isPackaged;
 const appDir = isDev ? path.join(__dirname, '..') : path.dirname(app.getPath('exe'));
-const zapretCoreDir = path.join(appDir, 'zapret-core');
-if (!fs.existsSync(zapretCoreDir)) fs.mkdirSync(zapretCoreDir, { recursive: true });
+const {loadClubDeployment,prepareClubCore} = require('./club-deployment');
+let clubDeployment;
+try {clubDeployment = loadClubDeployment({appDir,userDataPath});}
+catch(error) {dialog.showErrorBox('Godji: клубный пакет',error.message);app.exit(1);throw error;}
+const zapretCoreDir = clubDeployment ? clubDeployment.coreDir : path.join(appDir,'zapret-core');
+if (!clubDeployment && !fs.existsSync(zapretCoreDir)) fs.mkdirSync(zapretCoreDir,{recursive:true});
 
 const LISTS_DIR = path.join(zapretCoreDir, 'lists');
 const UTILS_DIR = path.join(zapretCoreDir, 'utils');
@@ -93,7 +98,7 @@ function patchForClub() {
 // СОСТОЯНИЕ ЗАЩИТЫ
 // ==========================================
 const {createOwnedProcesses,execute} = require('./owned-processes');
-const zapretProcesses = createOwnedProcesses({executables:['winws.exe','winws1.exe'].map(name => path.join(zapretCoreDir,'bin',name))});
+const zapretProcesses = createOwnedProcesses({executables:ENGINE_NAMES.map(name => path.join(zapretCoreDir,'bin',name))});
 async function checkZapretRunning() {return (await zapretProcesses.list()).length > 0;}
 
 // ==========================================
@@ -179,8 +184,8 @@ const appUpdater = createAppUpdater({
     } finally {clearTimeout(timer);}
   }
 });
-async function checkAppUpdate() {return appUpdater.check();}
-async function applyAppUpdate(onProgress) {return appUpdater.apply(onProgress);}
+async function checkAppUpdate() {if(clubDeployment) return {success:true,centralManaged:true,hasUpdate:false,canApply:false,message:'Клубная версия обновляется администратором в игровом образе.'};return appUpdater.check();}
+async function applyAppUpdate(onProgress) {if(clubDeployment) return {success:false,message:'Клубная версия обновляется на сервере, без установщика на клиенте.'};return appUpdater.apply(onProgress);}
 
 // ==========================================
 // РАСПАКОВКА ЯДРА
@@ -199,8 +204,8 @@ function moveFilesFromSubfolder() {
 }
 let coreUpdatePending = false;
 async function downloadAndExtractZapret() {
+  if(clubDeployment) return {success:false,message:'Обновите ядро в клубном пакете на сервере.'};
   if (coreUpdatePending) return {success:false,message:'Обновление ядра уже выполняется.'};
-  if ((await zapretProcesses.list({fresh:true})).length) return {success:false,message:'Сначала выключите защиту, затем обновите ядро.'};
   coreUpdatePending = true;
   let stage, backup;
   function removeStage(directory) {
@@ -208,6 +213,8 @@ async function downloadAndExtractZapret() {
     fs.rmSync(directory,{recursive:true,force:true});
   }
   try {
+    if (testProcess || protectionOperation) throw Error('Дождитесь завершения теста или переключения защиты.');
+    if ((await zapretProcesses.list({fresh:true})).length) throw Error('Сначала выключите защиту, затем обновите ядро.');
     const latest = await getLatestRelease();
     if (!latest) throw Error(releaseError || 'Не удалось проверить последнюю версию. Установленное ядро сохранено.');
     const savedConfig = fs.existsSync(path.join(zapretCoreDir,'best-config.txt')) ? fs.readFileSync(path.join(zapretCoreDir,'best-config.txt'),'utf8').trim() : null;
@@ -215,12 +222,11 @@ async function downloadAndExtractZapret() {
     const archive = path.join(stage,'download.zip'), extracted = path.join(stage,'extracted');
     await downloadCoreArchive(latest.url,archive);
     await extractZip(archive,{dir:extracted});
-    let newCore = extracted;
-    if (!fs.existsSync(path.join(newCore,'general.bat'))) {
-      const folder = fs.readdirSync(extracted).find(name => name.startsWith('zapret-discord-youtube-') && fs.statSync(path.join(extracted,name)).isDirectory());
-      if (folder) newCore = path.join(extracted,folder);
+    const newCore = findCoreRoot(extracted);
+    for (const name of ['lists/list-general-user.txt','lists/list-exclude-user.txt','lists/ipset-exclude-user.txt','utils/game_filter.enabled','utils/youtube_ws.enabled']) {
+      const oldFile = path.join(zapretCoreDir,name);
+      if (fs.existsSync(oldFile)) {fs.mkdirSync(path.dirname(path.join(newCore,name)),{recursive:true});fs.copyFileSync(oldFile,path.join(newCore,name));}
     }
-    if (!fs.existsSync(path.join(newCore,'general.bat')) || !fs.existsSync(path.join(newCore,'bin','winws.exe')) && !fs.existsSync(path.join(newCore,'bin','winws1.exe'))) throw Error('Архив не содержит корректного ядра Zapret. Старое ядро сохранено.');
     if (savedConfig && path.basename(savedConfig) === savedConfig && fs.existsSync(path.join(newCore,savedConfig))) fs.writeFileSync(path.join(newCore,'best-config.txt'),savedConfig);
     fs.writeFileSync(path.join(newCore,'_godji_version.txt'),latest.tag);
     backup = path.join(appDir,'.godji-core-backup-' + Date.now());
@@ -228,12 +234,14 @@ async function downloadAndExtractZapret() {
     try { fs.renameSync(newCore,zapretCoreDir); }
     catch (error) { fs.renameSync(backup,zapretCoreDir); backup = null; throw error; }
     patchForClub();
+    zapretProcesses.invalidate();
     try { removeStage(backup); backup = null; } catch (error) { console.warn('Core backup retained:',error.message); }
     return {success:true,message:'Zapret ' + latest.tag + ' установлен.'};
   } catch (error) {return {success:false,message:error.message};}
   finally {coreUpdatePending = false; if(stage) {try{removeStage(stage);}catch(error){console.warn(error.message);}}}
 }
 async function checkForUpdates() {
+  if(clubDeployment) return {success:true,centralManaged:true,hasUpdate:false,message:'Ядро поставляется в клубном пакете. Обновления распространяет администратор игрового образа.'};
   const latest = await getLatestRelease();
   if (!latest) return { success: false, message: releaseError || 'Не удалось проверить релиз. Установленное ядро сохранено.' };
   const local = readVersionFile(); const localLabel = local || 'не установлено';
@@ -253,6 +261,7 @@ function finishTest(best) {
   console.log('✅ Тесты завершены. Лучший конфиг:', best);
 }
 function runTests() {
+  if(coreUpdatePending || protectionOperation) return {success:false,message:'Дождитесь завершения обновления ядра или переключения защиты.'};
   if(testProcess) return {success:false,message:'Тест уже выполняется.'};
   const original = path.join(zapretCoreDir,'utils','test zapret.ps1');
   if(!fs.existsSync(original)) return {success:false,message:'Сначала скачайте ядро Zapret.'};
@@ -260,12 +269,13 @@ function runTests() {
   let script = path.join(runDir,'protocol-test.ps1');
   try {
     for(const name of listStrategies().list) buildHiddenBat(name,path.join(strategiesDir,name));
-    const source = require('./protocol-test').scopeProtocolTest(fs.readFileSync(original,'utf8'),{coreDir:zapretCoreDir,strategiesDir});
+    const {engineName} = inspectCore(zapretCoreDir);
+    const source = require('./protocol-test').scopeProtocolTest(fs.readFileSync(original,'utf8'),{coreDir:zapretCoreDir,strategiesDir,engineName});
     fs.writeFileSync(script,'\ufeff' + source);
   } catch(error) {return {success:false,message:error.message};}
   if (!fs.existsSync(script)) return { success: false, message: 'test zapret.ps1 не найден. Сначала «СКАЧАТЬ ZAPRET».' };
   testTotal = 0; testFinished = false; if (testTimer) clearTimeout(testTimer);
-  const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `[Console]::Out.AutoFlush = $true; $ProgressPreference = 'SilentlyContinue'; & '${script}'`], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `[Console]::Out.AutoFlush = $true; $ProgressPreference = 'SilentlyContinue'; & '${script.replace(/'/g,"''")}'`], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   testProcess = ps;
   ps.stdin.on('error', () => {}); ps.stdin.write('1\n'); ps.stdin.write('1\n'); ps.stdin.end();
   function failTest(message) {
@@ -289,30 +299,12 @@ function runTests() {
 function saveBestConfig(name) { fs.writeFileSync(path.join(zapretCoreDir, 'best-config.txt'), name); }
 
 // ==========================================
-// СКРЫТЫЙ ЗАПУСК (winws1) — read-only friendly
+// СКРЫТЫЙ ЗАПУСК Zapret 1 / 2
 // ==========================================
 function buildHiddenBat(configName,destination = path.join(runDir,'_godji_copy.bat')) {
-  const orig = path.join(zapretCoreDir, configName);             // читаем с сервера (read-only ок)
-  let text = fs.readFileSync(orig, 'utf8').replace(/\r\n/g, '\n');
-
-  const serverRoot = zapretCoreDir.endsWith(path.sep) ? zapretCoreDir : (zapretCoreDir + path.sep);
-  text = text.replace(/%~dp0/gi, serverRoot);
-
-  const lines = text.split('\n');
-  const patched = ['@echo off', `cd /d "${serverRoot}"`];
-  for (let raw of lines) {
-    let line = raw.replace(/[ \t]+$/, '');
-    const low = line.trim().toLowerCase();
-    if (low === '@echo off') continue;
-    if (/^call\s+(?:"[^"]*service\.bat"|service\.bat)\s+(?:status_zapret|check_updates|tcp_enable)\b/i.test(line.trim())) continue;
-    if (low.startsWith('cd /d')) continue;
-    if (/winws\d*\.exe/i.test(line) && /\bstart\b/i.test(line)) { line = line.replace(/\bstart\b/i, 'start /b /wait'); }
-    patched.push(line);
-  }
-  const copyPath = destination;
-  fs.writeFileSync(copyPath, patched.join('\r\n'));
-
-  return copyPath;
+  const text = buildHiddenStrategy(fs.readFileSync(path.join(zapretCoreDir,configName),'utf8'),{coreDir:zapretCoreDir});
+  fs.writeFileSync(destination,text);
+  return destination;
 }
 function runHiddenBat(batch) {
   const log = fs.openSync(path.join(runDir,'_godji_run.log'),'w');
@@ -324,8 +316,10 @@ function runHiddenBat(batch) {
 }
 async function runZapretService(enabled) {
   if (!enabled) {await zapretProcesses.stop();return true;}
+  if (coreUpdatePending || testProcess) throw Error('Дождитесь завершения обновления ядра или теста стратегий.');
   if ((await zapretProcesses.list({fresh:true})).length) return true;
   if ((await zapretProcesses.foreign()).length) throw Error('Запущен другой экземпляр Zapret. Godji не будет останавливать его или запускать второй фильтр. Сначала выключите другой экземпляр.');
+  inspectCore(zapretCoreDir);
   const cfg = path.join(zapretCoreDir,'best-config.txt');
   const name = fs.existsSync(cfg) ? fs.readFileSync(cfg,'utf8').trim() || 'general.bat' : 'general.bat';
   if (path.basename(name) !== name || !name.toLowerCase().endsWith('.bat') || !fs.existsSync(path.join(zapretCoreDir,name))) return false;
@@ -431,6 +425,7 @@ app.whenReady().then(async () => {
   if (!app.requestSingleInstanceLock()) {app.quit();return;}
   app.on('second-instance',() => {if(mainWindow){if(mainWindow.isMinimized())mainWindow.restore();mainWindow.focus();}});
   try {os.setPriority(process.pid,os.constants.priority.PRIORITY_BELOW_NORMAL);} catch {}
+  if(clubDeployment) await prepareClubCore(clubDeployment);
   try { patchForClub(); } catch (e) {}
   if (app.isPackaged) {
     try { app.setLoginItemSettings({ openAtLogin: false, name: 'GodjiZapret' }); } catch (e) {}
@@ -445,6 +440,7 @@ app.whenReady().then(async () => {
 ipcMain.handle('download-zapret', () => downloadAndExtractZapret());
 ipcMain.handle('check-updates', () => checkForUpdates());
 ipcMain.handle('run-tests', () => runTests());
+ipcMain.handle('get-deployment-info',() => ({clubMode:!!clubDeployment,revision:clubDeployment?.revision || null}));
 ipcMain.handle('get-app-version',() => app.getVersion());
 ipcMain.handle('check-status',async () => ({running:await checkZapretRunning()}));
 ipcMain.handle('get-game-filter', () => getGameFilter());

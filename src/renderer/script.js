@@ -278,3 +278,12 @@ window.addEventListener('blur',updateActivity);
 window.addEventListener('pagehide',() => statusPoller.stop());
 container.addEventListener('animationend',event => {if(event.animationName === 'coreIgnition') container.classList.remove('ignition');});
 updateActivity();
+
+if(window.electronAPI?.deploymentInfo) window.electronAPI.deploymentInfo().then(info => {
+    if(!info.clubMode) return;
+    document.getElementById('deploymentLabel').textContent = 'Клубная версия';
+    for(const id of ['updateBtn','downloadZapretBtn','updateAppBtn']) {
+        const button = document.getElementById(id);button.disabled = true;button.title = 'Обновляется администратором в игровом образе';
+    }
+    document.getElementById('updatesHint').textContent = 'Клубная версия обновляется администратором в игровом образе. Установщик на этом ПК не требуется. Локальные параметры и журналы не записываются на D:.';
+}).catch(error => notify(error.message));

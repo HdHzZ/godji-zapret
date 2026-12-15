@@ -1,8 +1,8 @@
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $destination = Join-Path $projectRoot 'zapret-core'
-$version = '1.10.3'
-$expectedHash = '244314ae1c24538a0d751601da8e0c925c843371eec4456eb15f14c4fd6b7058'
+$version = '2.0.0'
+$expectedHash = 'd684dd566ff286a4c4fc5615e06455058859f01e98142e2853468a9509ac3d70'
 if (Test-Path -LiteralPath $destination) {
     throw 'zapret-core already exists. Preserve your settings and move it aside before preparing a fresh core.'
 }
@@ -23,7 +23,9 @@ $source = $extracted
 if (-not (Test-Path -LiteralPath (Join-Path $source 'general.bat'))) {
     $source = (Get-ChildItem -LiteralPath $extracted -Directory | Where-Object { $_.Name -like 'zapret-discord-youtube-*' } | Select-Object -First 1).FullName
 }
-if (-not $source -or -not (Test-Path -LiteralPath (Join-Path $source 'bin\winws.exe'))) { throw 'The archive does not contain the expected Zapret engine.' }
+if (-not $source -or -not (Test-Path -LiteralPath (Join-Path $source 'bin\winws2.exe'))) { throw 'The archive does not contain the expected Zapret 2 engine.' }
+& node -e "require(process.argv[2]).inspectCore(process.argv[1])" $source (Join-Path $projectRoot 'src\core-layout.js')
+if ($LASTEXITCODE -ne 0) { throw 'The Zapret package is incomplete.' }
 Move-Item -LiteralPath $source -Destination $destination
 [IO.File]::WriteAllText((Join-Path $destination '_godji_version.txt'), $version)
 # Remove only the checked, fixed staging directory inside this project.

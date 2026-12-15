@@ -6,6 +6,7 @@ const vm = require('vm');
 const {createOwnedProcesses} = require('../src/owned-processes');
 const {createActivityPoller} = require('../src/renderer/activity-poller');
 const {scopeProtocolTest} = require('../src/protocol-test');
+const {buildHiddenStrategy} = require('../src/core-layout');
 
 test('process discovery is shared and cached without spawning commands on every poll',async () => {
   let count = 0, now = 0;
@@ -46,11 +47,7 @@ test('visibility poller schedules nothing while hidden and never overlaps reques
   poller.stop();assert.equal(timer,null);
 });
 test('bat launcher waits for its child without monitoring loops or global TCP changes',() => {
-  const source = fs.readFileSync(path.join(__dirname,'../src/main.js'),'utf8');
-  const begin = source.indexOf('function buildHiddenBat('), end = source.indexOf('function runHiddenBat(',begin);
-  let result;
-  const context = {path,zapretCoreDir:path.resolve('fixtures/core'),runDir:path.resolve('fixtures/run'),fs:{readFileSync:() => '@echo off\ncall service.bat status_zapret\ncall service.bat check_updates\ncall service.bat load_game_filter\nstart "core" /min "%BIN%winws1.exe" --test',writeFileSync:(file,text) => {result = text;}}};
-  vm.runInNewContext(source.slice(begin,end),context);context.buildHiddenBat('general.bat');
+  const result = buildHiddenStrategy('@echo off\ncall service.bat status_zapret\ncall service.bat check_updates\ncall service.bat load_game_filter\nstart "core" /min "%BIN%winws1.exe" --test',{coreDir:path.resolve('fixtures/core')});
   assert(result.includes('start /b /wait'));assert(result.includes('load_game_filter'));
   assert(!/tasklist|status_zapret|check_updates|tcp_enable|godjiwait/.test(result));
 });
