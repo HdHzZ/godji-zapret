@@ -143,17 +143,47 @@ async function loadSettings() {
     } catch (e) { console.warn('loadSettings', e); }
 }
 
-document.querySelectorAll('#gameSeg .seg-btn').forEach(b => b.addEventListener('click', async () => { const m = b.dataset.mode; highlightSeg('gameSeg', await window.electronAPI.setGameFilter(m)); if (m !== 'disabled') notify('Перезапустите защиту (выкл/вкл Godji), чтобы Game Filter применился.'); }));
-document.querySelectorAll('#ipsetSeg .seg-btn').forEach(b => b.addEventListener('click', async () => { const t = b.dataset.mode; const res = await window.electronAPI.setIpsetMode(t); highlightSeg('ipsetSeg', res); if (t === 'loaded' && res !== 'loaded') notify('Нет бэкапа списка. Нажмите «ОБНОВИТЬ СПИСОК IPSET».'); else notify('Перезапустите защиту для применения IPSet.'); }));
+document.querySelectorAll('#gameSeg .seg-btn').forEach(button => button.addEventListener('click', async () => {
+    try {
+        highlightSeg('gameSeg', await window.electronAPI.setGameFilter(button.dataset.mode));
+        notify('Перезапустите защиту для применения игрового фильтра.');
+    } catch (error) { notify(error.message); }
+}));
+document.querySelectorAll('#ipsetSeg .seg-btn').forEach(button => button.addEventListener('click', async () => {
+    try {
+        const target = button.dataset.mode;
+        const result = await window.electronAPI.setIpsetMode(target);
+        highlightSeg('ipsetSeg', result);
+        notify(target === 'loaded' && result !== 'loaded' ? 'Нет бэкапа списка. Нажмите «Обновить список IPSet».' : 'Перезапустите защиту для применения IPSet.');
+    } catch (error) { notify(error.message); }
+}));
 
 const updateIpsetBtn = document.getElementById('updateIpsetBtn');
-if (updateIpsetBtn) updateIpsetBtn.addEventListener('click', async () => { updateIpsetBtn.disabled = true; const o = updateIpsetBtn.textContent; updateIpsetBtn.textContent = 'Обновляем…'; const r = await window.electronAPI.updateIpset(); updateIpsetBtn.disabled = false; updateIpsetBtn.textContent = o; if (r.success) { highlightSeg('ipsetSeg', r.status); notify(r.message); } else notify('Ошибка: ' + r.message); });
+if (updateIpsetBtn) updateIpsetBtn.addEventListener('click', async () => {
+    updateIpsetBtn.disabled = true;
+    const label = updateIpsetBtn.textContent;
+    updateIpsetBtn.textContent = 'Обновляем…';
+    try {
+        const result = await window.electronAPI.updateIpset();
+        if (result.success) highlightSeg('ipsetSeg', result.status);
+        notify(result.message);
+    } catch (error) { notify(error.message); }
+    finally { updateIpsetBtn.disabled = false; updateIpsetBtn.textContent = label; }
+});
 
 const updateHostsBtn = document.getElementById('updateHostsBtn');
 if (updateHostsBtn) updateHostsBtn.addEventListener('click', async () => { updateHostsBtn.disabled = true; const o = updateHostsBtn.textContent; updateHostsBtn.textContent = 'Проверяем…'; const r = await window.electronAPI.updateHosts(); updateHostsBtn.disabled = false; updateHostsBtn.textContent = o; notify(r.message); });
 
 const applyStrategy = document.getElementById('applyStrategy');
-if (applyStrategy) applyStrategy.addEventListener('click', async () => { const sel = document.getElementById('strategySelect'); if (!sel || !sel.value) return; await window.electronAPI.setStrategy(sel.value); const cur = document.getElementById('currentStrategy'); if (cur) cur.textContent = 'Текущая: ' + sel.value; notify('Стратегия сохранена. Перезапустите защиту для применения.'); });
+if (applyStrategy) applyStrategy.addEventListener('click', async () => {
+    const name = document.getElementById('strategySelect')?.value;
+    if (!name) return;
+    try {
+        const saved = await window.electronAPI.setStrategy(name);
+        document.getElementById('currentStrategy').textContent = 'Текущая: ' + saved;
+        notify('Стратегия сохранена. Перезапустите защиту для применения.');
+    } catch (error) { notify(error.message); }
+});
 
 const diagBtn = document.getElementById('diagBtn');
 if (diagBtn) diagBtn.addEventListener('click', async () => {
@@ -168,9 +198,9 @@ if (diagBtn) diagBtn.addEventListener('click', async () => {
 const removeServiceBtn = document.getElementById('removeServiceBtn');
 if (removeServiceBtn) removeServiceBtn.addEventListener('click', async () => {
     removeServiceBtn.disabled = true; const o = removeServiceBtn.textContent; removeServiceBtn.textContent = 'Выполняем…';
-    const r = await window.electronAPI.removeZapretService();
-    removeServiceBtn.disabled = false; removeServiceBtn.textContent = o;
-    notify(r.message);
+    try { notify((await window.electronAPI.removeZapretService()).message); }
+    catch (error) { notify(error.message); }
+    finally { removeServiceBtn.disabled = false; removeServiceBtn.textContent = o; }
 });
 let scannedNames = [];
 const scanServicesBtn = document.getElementById('scanServicesBtn');
@@ -191,8 +221,10 @@ if (scanServicesBtn) scanServicesBtn.addEventListener('click', async () => {
 if (removeFoundBtn) removeFoundBtn.addEventListener('click', async () => {
     if (!scannedNames.length) return;
     removeFoundBtn.disabled = true; const o = removeFoundBtn.textContent; removeFoundBtn.textContent = 'Выполняем…';
-    const res = await window.electronAPI.removeServices(scannedNames);
-    removeFoundBtn.disabled = false; removeFoundBtn.textContent = o;
+    let res;
+    try { res = await window.electronAPI.removeServices(scannedNames); }
+    catch (error) { notify(error.message); return; }
+    finally { removeFoundBtn.disabled = false; removeFoundBtn.textContent = o; }
     const failed = res.filter(r => !r.removed).map(r => r.name);
     if (failed.length) notify('Службы не изменены: ' + failed.join(', '));
     else { notify('Все найденные службы удалены.'); if (serviceList) serviceList.innerHTML = '<div class="diag-item diag-ok">✓  Службы удалены</div>'; removeFoundBtn.style.display = 'none'; scannedNames = []; }
@@ -285,5 +317,45 @@ if(window.electronAPI?.deploymentInfo) window.electronAPI.deploymentInfo().then(
     for(const id of ['updateBtn','downloadZapretBtn','updateAppBtn']) {
         const button = document.getElementById(id);button.disabled = true;button.title = 'Обновляется администратором в игровом образе';
     }
+    document.querySelector('#automationScope option[value="maintenance"]').disabled = true;
     document.getElementById('updatesHint').textContent = 'Клубная версия обновляется администратором в игровом образе. Установщик на этом ПК не требуется. Локальные параметры и журналы не записываются на D:.';
 }).catch(error => notify(error.message));
+
+if (window.electronAPI?.automationStatus) {
+    const section = document.getElementById('automationSection');
+    const scope = document.getElementById('automationScope');
+    const toggle = document.getElementById('automationToggle');
+    const copy = document.getElementById('automationCopy');
+    const state = document.getElementById('automationState');
+    let active = false;
+    window.electronAPI.onAutomationChange?.(() => {
+        if (adminPanel.classList.contains('active')) void loadSettings();
+        void statusPoller.wake();
+    });
+    function renderAutomation(info) {
+        active = info.active;
+        if (active) scope.value = info.scope;
+        scope.disabled = active;
+        toggle.querySelector('span').textContent = active ? 'Выключить доступ' : 'Включить доступ';
+        state.textContent = active ? 'Локальная сессия активна до закрытия Godji' : 'Сессия выключена';
+        copy.disabled = !active;
+        section.hidden = false;
+    }
+    window.electronAPI.automationStatus().then(renderAutomation).catch(error => notify(error.message));
+    toggle.addEventListener('click', async () => {
+        toggle.disabled = copy.disabled = scope.disabled = true;
+        try {
+            const info = active ? await window.electronAPI.automationStop() : await window.electronAPI.automationStart(scope.value);
+            renderAutomation(info);
+        } catch (error) {
+            renderAutomation(await window.electronAPI.automationStatus().catch(() => ({active: false})));
+            notify(error.message);
+        } finally { toggle.disabled = false; }
+    });
+    copy.addEventListener('click', async () => {
+        try {
+            await window.electronAPI.automationCopy();
+            notify('Конфигурация MCP скопирована. Она содержит ключ этой сессии.');
+        } catch (error) { notify(error.message); }
+    });
+}

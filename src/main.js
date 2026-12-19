@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell, net, screen, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, net, screen, dialog, clipboard } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const https = require('https');
@@ -7,6 +7,8 @@ const os = require('os');
 const { spawn, exec, execFile } = require('child_process');
 const extractZip = require('extract-zip');
 const {ENGINE_NAMES, inspectCore, findCoreRoot, buildHiddenStrategy} = require('./core-layout');
+const {createController, gameModes} = require('./automation/controller');
+const {createLocalSession} = require('./automation/local-session');
 
 // Opaque windows use the compositor. Opt in only for a broken GPU driver.
 if (process.env.GODJI_SOFTWARE_RENDERING === '1') app.disableHardwareAcceleration();
@@ -32,6 +34,7 @@ if (!clubDeployment && !fs.existsSync(zapretCoreDir)) fs.mkdirSync(zapretCoreDir
 const LISTS_DIR = path.join(zapretCoreDir, 'lists');
 const UTILS_DIR = path.join(zapretCoreDir, 'utils');
 const GAME_FLAG = path.join(UTILS_DIR, 'game_filter.enabled');
+const STRATEGY_FILE = path.join(zapretCoreDir, 'best-config.txt');
 const IPSET_FILE = path.join(LISTS_DIR, 'ipset-all.txt');
 const IPSET_BACKUP = IPSET_FILE + '.backup';
 const IPSET_MARKER = '203.0.113.113/32';
@@ -100,6 +103,12 @@ function patchForClub() {
 const {createOwnedProcesses,execute} = require('./owned-processes');
 const zapretProcesses = createOwnedProcesses({executables:ENGINE_NAMES.map(name => path.join(zapretCoreDir,'bin',name))});
 async function checkZapretRunning() {return (await zapretProcesses.list()).length > 0;}
+let startedCore;
+async function zapretStatus() {
+  const ids = await zapretProcesses.list();
+  const runningStrategy = ids.some(pid => startedCore?.ids.includes(pid)) ? startedCore.strategy : null;
+  return {running: ids.length > 0, runningStrategy};
+}
 
 // ==========================================
 // СКАЧИВАНИЕ
@@ -315,7 +324,7 @@ function runHiddenBat(batch) {
   return new Promise((resolve,reject) => {child.once('spawn',resolve);child.once('error',reject);});
 }
 async function runZapretService(enabled) {
-  if (!enabled) {await zapretProcesses.stop();return true;}
+  if (!enabled) {await zapretProcesses.stop();startedCore = undefined;return true;}
   if (coreUpdatePending || testProcess) throw Error('Дождитесь завершения обновления ядра или теста стратегий.');
   if ((await zapretProcesses.list({fresh:true})).length) return true;
   if ((await zapretProcesses.foreign()).length) throw Error('Запущен другой экземпляр Zapret. Godji не будет останавливать его или запускать второй фильтр. Сначала выключите другой экземпляр.');
@@ -326,7 +335,8 @@ async function runZapretService(enabled) {
   await runHiddenBat(buildHiddenBat(name));
   for (let attempt = 0; attempt < 5; attempt++) {
     await new Promise(resolve => setTimeout(resolve,350));
-    if ((await zapretProcesses.list({fresh:true})).length) return true;
+    const ids = await zapretProcesses.list({fresh:true});
+    if (ids.length) {startedCore = {ids, strategy: name};return true;}
   }
   return false;
 }
@@ -368,8 +378,29 @@ function runCmd(command) {
   return new Promise(resolve => exec(command,{windowsHide:true,timeout:10000,maxBuffer:2*1024*1024},(error,stdout,stderr) => resolve({out:stdout || stderr || '',code:error ? error.code || 1 : 0})));
 }
 function countLines(file) { try { return fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(l => l.length > 0).length; } catch (e) { return 0; } }
-function getGameFilter() { if (!fs.existsSync(GAME_FLAG)) return 'disabled'; try { const m = fs.readFileSync(GAME_FLAG, 'utf8').trim().toLowerCase(); return ['all', 'tcp', 'udp'].includes(m) ? m : 'disabled'; } catch (e) { return 'disabled'; } }
-function setGameFilter(mode) { if (mode === 'disabled' || !mode) { try { fs.unlinkSync(GAME_FLAG); } catch (e) {} return getGameFilter(); } if (!fs.existsSync(UTILS_DIR)) fs.mkdirSync(UTILS_DIR, { recursive: true }); fs.writeFileSync(GAME_FLAG, mode.toLowerCase()); return getGameFilter(); }
+function readOptionalFile(file) {
+  try { return fs.readFileSync(file); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+function getGameFilter() {
+  const contents = readOptionalFile(GAME_FLAG)?.toString('utf8').trim().toLowerCase() || '';
+  const mode = contents.match(/^mode=([a-z]+)\s*$/m)?.[1] || contents;
+  return gameModes.includes(mode) ? mode : 'disabled';
+}
+function setGameFilter(mode) {
+  if (!gameModes.includes(mode)) throw Error('Некорректный режим игрового фильтра.');
+  const contents = readOptionalFile(GAME_FLAG)?.toString('utf8') || '';
+  if (/^(mode|tcp|udp)=/im.test(contents)) {
+    const lines = contents.split(/\r?\n/).filter(line => !/^mode=/i.test(line));
+    fs.writeFileSync(GAME_FLAG, [`mode=${mode}`, ...lines].join('\r\n'));
+  } else if (mode === 'disabled') {
+    fs.rmSync(GAME_FLAG, {force: true});
+  } else {
+    fs.mkdirSync(UTILS_DIR, {recursive: true});
+    fs.writeFileSync(GAME_FLAG, mode);
+  }
+  return getGameFilter();
+}
 function getIpsetStatus() { if (!fs.existsSync(IPSET_FILE)) return 'none'; if (countLines(IPSET_FILE) === 0) return 'any'; try { if (fs.readFileSync(IPSET_FILE, 'utf8').includes(IPSET_MARKER)) return 'none'; } catch (e) {} return 'loaded'; }
 function setIpsetMode(target) { const cur = getIpsetStatus(); if (target === cur) return cur; if (!fs.existsSync(LISTS_DIR)) fs.mkdirSync(LISTS_DIR, { recursive: true }); if (target === 'none') { if (cur === 'loaded' && !fs.existsSync(IPSET_BACKUP)) { try { fs.copyFileSync(IPSET_FILE, IPSET_BACKUP); } catch (e) {} } fs.writeFileSync(IPSET_FILE, IPSET_MARKER + '\r\n'); } else if (target === 'any') { fs.writeFileSync(IPSET_FILE, ''); } else if (target === 'loaded') { if (fs.existsSync(IPSET_BACKUP)) { try { fs.copyFileSync(IPSET_BACKUP, IPSET_FILE); } catch (e) { return cur; } } else return cur; } return getIpsetStatus(); }
 async function updateIpset() { try { if (!fs.existsSync(LISTS_DIR)) fs.mkdirSync(LISTS_DIR, { recursive: true }); await downloadFile(IPSET_URL, IPSET_FILE); return { success: true, status: getIpsetStatus(), message: 'Список IPSet обновлён' }; } catch (e) { return { success: false, message: e.message }; } }
@@ -391,7 +422,19 @@ function listStrategies() {
   let current = 'general.bat'; const cfg = path.join(zapretCoreDir, 'best-config.txt'); if (fs.existsSync(cfg)) { const v = fs.readFileSync(cfg, 'utf8').trim(); if (v) current = v; }
   return { list: files, current };
 }
-function setStrategy(name) { fs.writeFileSync(path.join(zapretCoreDir, 'best-config.txt'), name); return name; }
+function setStrategy(name) {
+  if (!listStrategies().list.includes(name)) throw Error('Стратегия отсутствует в установленном ядре.');
+  fs.writeFileSync(STRATEGY_FILE, name);
+  return name;
+}
+function automationStrategies() {
+  const {list, current} = listStrategies();
+  const strategies = list.filter(name => {
+    if (!/^general(?: \([a-z0-9 ._-]+\))?\.bat$/i.test(name)) return false;
+    try { return fs.lstatSync(path.join(zapretCoreDir, name)).isFile(); } catch { return false; }
+  });
+  return {list: strategies, current};
+}
 async function runDiagnostics() {
   const results = [], add = (status,text) => results.push({status,text});
   const [bfe,proxy,tcp,adguard,services] = await Promise.all(['sc query BFE','reg query "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings" /v ProxyEnable','netsh interface tcp show global','tasklist /FI "IMAGENAME eq AdguardSvc.exe" /FO CSV /NH','sc query type= service state= all'].map(runCmd));
@@ -413,6 +456,55 @@ const telegramProxy = createTelegramProxy({
   executable: path.join(app.isPackaged ? process.resourcesPath : appDir, 'tg-proxy', 'GodjiTelegramProxy', 'GodjiTelegramProxy.exe'),
   dataDir: userDataPath, shell
 });
+async function telegramStatusForAutomation() {
+  const {installed, running, ready, error} = await telegramProxy.status();
+  return {installed, running, ready, hasError: Boolean(error)};
+}
+
+const controller = createController({
+  directory: path.join(userDataPath, 'automation'),
+  isBusy: () => Boolean(coreUpdatePending || testProcess || protectionOperation),
+  clubMode: Boolean(clubDeployment),
+  logError: logStartup,
+  onMutation: () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('automation-change'); },
+  api: {
+    deployment: () => ({appVersion: app.getVersion(), coreVersion: readVersionFile(), clubMode: Boolean(clubDeployment), revision: clubDeployment?.revision || null}),
+    strategies: automationStrategies,
+    gameFilter: getGameFilter,
+    setGameFilter,
+    setStrategy,
+    ipsetStatus: getIpsetStatus,
+    setIpsetMode,
+    diagnostics: runDiagnostics,
+    scanServices,
+    checkAppUpdate,
+    checkCoreUpdate: checkForUpdates,
+    downloadCore: downloadAndExtractZapret,
+    zapretStatus,
+    zapretSet: async enabled => {
+      // Only the installed strategies shown in the catalog may be started by automation.
+      if (enabled) {
+        const {list, current} = automationStrategies();
+        if (!list.includes(current)) return false;
+      }
+      return runZapretService(enabled);
+    },
+    telegramStatus: telegramStatusForAutomation,
+    telegramAction: name => telegramProxy.action(name),
+    captureSettings: () => [readOptionalFile(STRATEGY_FILE), readOptionalFile(GAME_FLAG)],
+    restoreSettings: snapshot => {
+      let failed;
+      for (const [index, file] of [STRATEGY_FILE, GAME_FLAG].entries()) {
+        try {
+          if (snapshot[index] === null) fs.rmSync(file, {force: true});
+          else fs.writeFileSync(file, snapshot[index]);
+        } catch (error) { failed = error; }
+      }
+      if (failed) throw failed;
+    }
+  }
+});
+const automation = createLocalSession(controller.dispatch);
 let mainWindow;
 function createWindow() {
   const area = screen.getPrimaryDisplay().workAreaSize;
@@ -437,28 +529,50 @@ app.whenReady().then(async () => {
 // ==========================================
 // IPC
 // ==========================================
-ipcMain.handle('download-zapret', () => downloadAndExtractZapret());
+function exclusiveIpc(channel, handler) {
+  ipcMain.handle(channel, (_event, ...args) => controller.exclusive(() => handler(...args)));
+}
+function localAutomationIpc(channel, handler) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) {
+      throw Error('Сессию автоматизации можно настроить только из окна Godji.');
+    }
+    return handler(...args);
+  });
+}
+
+localAutomationIpc('automation-status', automation.status);
+localAutomationIpc('automation-start', automation.start);
+localAutomationIpc('automation-stop', automation.stop);
+localAutomationIpc('automation-copy', () => {
+  const bridge = app.isPackaged ? path.join(process.resourcesPath, 'automation', 'godji.mjs') : path.join(appDir, 'src', 'automation', 'bridge.mjs');
+  clipboard.writeText(JSON.stringify({mcpServers: {godji: {command: 'node', args: [bridge, 'mcp'], env: automation.connection()}}}, null, 2));
+  return true;
+});
+app.on('before-quit', () => { void automation.stop(); });
+
+exclusiveIpc('download-zapret', downloadAndExtractZapret);
 ipcMain.handle('check-updates', () => checkForUpdates());
-ipcMain.handle('run-tests', () => runTests());
+exclusiveIpc('run-tests', runTests);
 ipcMain.handle('get-deployment-info',() => ({clubMode:!!clubDeployment,revision:clubDeployment?.revision || null}));
 ipcMain.handle('get-app-version',() => app.getVersion());
 ipcMain.handle('check-status',async () => ({running:await checkZapretRunning()}));
 ipcMain.handle('get-game-filter', () => getGameFilter());
-ipcMain.handle('set-game-filter', (e, mode) => setGameFilter(mode));
+exclusiveIpc('set-game-filter', setGameFilter);
 ipcMain.handle('get-ipset-status', () => getIpsetStatus());
-ipcMain.handle('set-ipset-mode', (e, target) => setIpsetMode(target));
-ipcMain.handle('update-ipset', () => updateIpset());
+exclusiveIpc('set-ipset-mode', setIpsetMode);
+exclusiveIpc('update-ipset', updateIpset);
 ipcMain.handle('update-hosts', () => updateHosts());
 ipcMain.handle('run-diagnostics', () => runDiagnostics());
 ipcMain.handle('list-strategies', () => listStrategies());
-ipcMain.handle('set-strategy', (e, name) => setStrategy(name));
-ipcMain.handle('remove-zapret-service', () => removeZapretService());
+exclusiveIpc('set-strategy', setStrategy);
+exclusiveIpc('remove-zapret-service', removeZapretService);
 ipcMain.handle('scan-services', () => scanServices());
-ipcMain.handle('remove-services', (e, names) => removeServices(names));
+exclusiveIpc('remove-services', removeServices);
 ipcMain.handle('check-app-update', () => checkAppUpdate());
-ipcMain.handle('apply-app-update', () => applyAppUpdate((pct) => { if (mainWindow) mainWindow.webContents.send('app-update-progress', pct); }));
+exclusiveIpc('apply-app-update', () => applyAppUpdate((pct) => { if (mainWindow) mainWindow.webContents.send('app-update-progress', pct); }));
 let protectionOperation = null;
-ipcMain.handle('toggle-zapret', (e, enabled) => {
+exclusiveIpc('toggle-zapret', enabled => {
   if (typeof enabled !== 'boolean') return {success:false,message:'Некорректная команда'};
   if (protectionOperation) return {success:false,message:'Дождитесь завершения предыдущей операции'};
   protectionOperation = (async () => {
@@ -469,7 +583,7 @@ ipcMain.handle('toggle-zapret', (e, enabled) => {
   return protectionOperation;
 });
 ipcMain.handle('telegram-status', () => telegramProxy.status());
-ipcMain.handle('telegram-action', (e, action) => telegramProxy.action(action));
+exclusiveIpc('telegram-action', action => telegramProxy.action(action));
 ipcMain.on('open-admin-panel', () => {});
 ipcMain.on('minimize-app',() => mainWindow?.minimize());
 ipcMain.on('close-app', () => app.quit());

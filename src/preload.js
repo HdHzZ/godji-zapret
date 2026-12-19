@@ -6,6 +6,11 @@ function listen(channel, callback) {
 }
 
 contextBridge.exposeInMainWorld('electronAPI', {
+  automationStatus: () => ipcRenderer.invoke('automation-status'),
+  automationStart: (scope) => ipcRenderer.invoke('automation-start', scope),
+  automationStop: () => ipcRenderer.invoke('automation-stop'),
+  automationCopy: () => ipcRenderer.invoke('automation-copy'),
+  onAutomationChange: (callback) => listen('automation-change', callback),
   telegramStatus: () => ipcRenderer.invoke('telegram-status'),
   telegramAction: (action) => ipcRenderer.invoke('telegram-action', action),
   deploymentInfo: () => ipcRenderer.invoke('get-deployment-info'),

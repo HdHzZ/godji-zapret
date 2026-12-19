@@ -33,6 +33,7 @@ function findRceditBin() {
 module.exports = async function (context) {
   const dir = context.appOutDir;
   if (!dir || !fs.existsSync(dir)) return;
+  await require('./build-automation')(path.join(dir, 'resources', 'automation'));
 
   const bin = findRceditBin();
   if (!bin) {

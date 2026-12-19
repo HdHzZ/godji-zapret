@@ -60,6 +60,20 @@
         </section>
         <section class="tab-page" role="tabpanel" id="page-tools" aria-labelledby="tab-tools" hidden>
             <div class="page-heading"><h3>Проверки и диагностика</h3><p>Если подключение работает нестабильно.</p></div>
+            <div class="settings-section" id="automationSection" hidden>
+                <h4>Доступ для ИИ и CLI</h4>
+                <p class="field-hint" id="automationState" role="status">Сессия выключена</p>
+                <label class="field-hint" for="automationScope">Разрешения сессии</label>
+                <select id="automationScope" class="strategy-select">
+                    <option value="read">Чтение и диагностика</option>
+                    <option value="control">Управление и профили</option>
+                    <option value="maintenance">Управление и обновление ядра</option>
+                </select>
+                <div class="action-row">
+                    <button class="admin-action-btn" id="automationToggle" type="button"><span>Включить доступ</span></button>
+                    <button class="admin-action-btn" id="automationCopy" type="button" disabled><span>Скопировать MCP</span></button>
+                </div>
+            </div>
             <div class="settings-section"><h4>Состояние системы</h4><p class="field-hint">Проверка служб и возможных конфликтов.</p><button class="admin-action-btn" id="diagBtn"><span>Запустить диагностику</span></button><div class="diag-list" id="diagResults"></div></div>
             <div class="settings-section"><h4>Подбор стратегии</h4><p class="field-hint">Тест может занять несколько минут.</p><button class="admin-action-btn" id="testBtn"><span>Протестировать стратегии</span></button></div>
             <details class="settings-section advanced-section"><summary>Дополнительные действия<svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></summary><div class="advanced-content"><button class="mini-btn wide" id="updateHostsBtn">Проверить hosts</button><button class="mini-btn wide" id="scanServicesBtn">Проверить конфликты служб</button><div class="service-list" id="serviceList"></div><button class="mini-btn wide danger-btn" id="removeFoundBtn" style="display:none;">Удалить свои службы</button><button class="mini-btn wide danger-btn" id="removeServiceBtn">Остановить своё ядро и службу</button></div></details>
