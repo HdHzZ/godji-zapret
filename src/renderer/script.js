@@ -18,6 +18,9 @@ const testProgressText = document.getElementById('testProgressText');
 
 let isActive = false;
 let statusPending = false;
+let strategyBusy = false;
+let testing = false;
+let statusGeneration = 0;
 let appUpdating = false; // флаг, чтобы глобальный listener прогресса апдейта оболочки не реагировал вхолостую
 
 let noticeTimer;
@@ -29,8 +32,7 @@ document.getElementById('notice').addEventListener('click',() => {document.getEl
 function applyVisualState(active) {
     isActive = !!active;
     btn.setAttribute('aria-pressed',String(isActive));
-    btn.setAttribute('aria-label',isActive ? 'Выключить защиту' : 'Включить защиту');
-    powerLabel.textContent = isActive ? 'Отключить' : 'Подключить';
+    powerLabel.textContent = isActive ? 'Выключить' : 'Включить';
     container.classList.toggle('active',isActive);
 }
 let togglePending = false;
@@ -54,29 +56,57 @@ function showProtection(zapret,telegram) {
     document.getElementById('zapretSummary').textContent = zapret.running ? 'Работает' : 'Отключён';
     document.getElementById('zapretCard').dataset.state = zapret.running ? 'ready' : 'off';
     const complete = zapret.running && telegram.ready && !telegram.error;
-    statusText.textContent = complete ? 'Всё подключено' : isActive ? 'Подключено частично' : 'Готово к подключению';
-    document.getElementById('connectionHint').textContent = complete ? 'Zapret и Telegram работают.' : isActive ? 'Проверьте состояние компонентов в настройках.' : 'Запустите Zapret и Telegram одним нажатием.';
+    const state = zapret.error || (isActive && !complete) ? 'error' : complete ? 'on' : 'off';
+    setConnectionState(state, zapret.error || 'Подключено частично. Подробнее в настройках.');
+    if (zapret.profile) showProfile(zapret.profile);
+}
+function setConnectionState(state, message = '') {
+    container.dataset.state = state;
+    statusText.dataset.state = state;
+    statusText.textContent = {on:'Включено', off:'Выключено', error:'Ошибка'}[state];
+    const hint = document.getElementById('connectionHint');
+    hint.hidden = state !== 'error';
+    hint.textContent = hint.hidden ? '' : message;
+}
+function showProfile(name) {
+    const label = document.getElementById('profileLabel');
+    label.textContent = 'Профиль: ' + name;
+    label.title = label.textContent;
 }
 async function pollStatus() {
-    if (document.hidden || statusPending || togglePending || !window.electronAPI?.checkStatus) return;
+    if (document.hidden || statusPending || togglePending || strategyBusy || !window.electronAPI?.checkStatus) return;
+    const generation = statusGeneration;
     statusPending = true;
-    try { const [zapret, telegram] = await Promise.all([window.electronAPI.checkStatus(), window.electronAPI.telegramStatus()]); showProtection(zapret, telegram); }
-    catch (e) { console.warn('Status', e); }
+    try {
+        const [zapret, telegram] = await Promise.all([window.electronAPI.checkStatus(), window.electronAPI.telegramStatus()]);
+        if (generation === statusGeneration) showProtection(zapret, telegram);
+    } catch (e) {
+        if (generation !== statusGeneration) return;
+        setConnectionState('error', 'Не удалось прочитать состояние подключения.');
+        console.warn('Status', e);
+    }
     finally { statusPending = false; }
 }
 async function toggleState() {
-    if (togglePending || !window.electronAPI) return;
+    if (togglePending || strategyBusy || !window.electronAPI) return;
+    statusGeneration++;
     const desired = !isActive;
     togglePending = true; btn.disabled = true;
-    container.classList.add('ignition','busy'); btn.setAttribute('aria-busy','true');
+    container.classList.add('busy'); btn.setAttribute('aria-busy','true');
+    statusText.removeAttribute('data-state');
+    container.removeAttribute('data-state');
     statusText.textContent = desired ? 'Подключаем…' : 'Отключаем…';
     powerLabel.textContent = 'Подождите';
-    document.getElementById('connectionHint').textContent = 'Это может занять несколько секунд.';
+    document.getElementById('connectionHint').hidden = true;
     try {
         const result = await window.electronAPI.toggleZapret(desired);
         if (!result.success) notify(result.message || 'Не удалось выполнить команду');
         const [zapret, telegram] = await Promise.all([window.electronAPI.checkStatus(), window.electronAPI.telegramStatus()]); showProtection(zapret, telegram);
-    } catch (e) { notify(e.message); statusText.textContent = 'Не удалось подключиться'; powerLabel.textContent = isActive ? 'Отключить' : 'Повторить'; }
+    } catch (e) {
+        notify(e.message);
+        setConnectionState('error', desired ? 'Не удалось подключиться. Откройте проверки.' : 'Не удалось отключиться. Откройте проверки.');
+        powerLabel.textContent = isActive ? 'Выключить' : 'Повторить';
+    }
     finally { togglePending = false; btn.disabled = false; container.classList.remove('busy'); btn.setAttribute('aria-busy','false'); }
 }
 document.querySelectorAll('[data-tg]').forEach(button => button.addEventListener('click', async () => {
@@ -134,13 +164,16 @@ if(window.electronAPI?.appVersion) window.electronAPI.appVersion().then(version 
 function highlightSeg(id, mode) { const c = document.getElementById(id); if (!c) return; c.querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === mode)); }
 async function loadSettings() {
     try {
-        highlightSeg('gameSeg', await window.electronAPI.getGameFilter());
-        highlightSeg('ipsetSeg', await window.electronAPI.getIpsetStatus());
+        const generation = statusGeneration;
         const st = await window.electronAPI.listStrategies();
+        if (generation !== statusGeneration) return;
         const sel = document.getElementById('strategySelect'), cur = document.getElementById('currentStrategy');
         if (sel) { sel.innerHTML = ''; st.list.forEach(f => { const o = document.createElement('option'); o.value = f; o.textContent = f; if (f === st.current) o.selected = true; sel.appendChild(o); }); }
         if (cur) cur.textContent = 'Текущая: ' + st.current;
-    } catch (e) { console.warn('loadSettings', e); }
+        showProfile(st.current);
+        highlightSeg('gameSeg', await window.electronAPI.getGameFilter());
+        highlightSeg('ipsetSeg', await window.electronAPI.getIpsetStatus());
+    } catch (e) { notify('Ошибка чтения настроек. ' + e.message); }
 }
 
 document.querySelectorAll('#gameSeg .seg-btn').forEach(button => button.addEventListener('click', async () => {
@@ -175,14 +208,37 @@ const updateHostsBtn = document.getElementById('updateHostsBtn');
 if (updateHostsBtn) updateHostsBtn.addEventListener('click', async () => { updateHostsBtn.disabled = true; const o = updateHostsBtn.textContent; updateHostsBtn.textContent = 'Проверяем…'; const r = await window.electronAPI.updateHosts(); updateHostsBtn.disabled = false; updateHostsBtn.textContent = o; notify(r.message); });
 
 const applyStrategy = document.getElementById('applyStrategy');
+function setStrategyBusy(busy) {
+    strategyBusy = busy;
+    statusGeneration++;
+    btn.disabled = busy || togglePending;
+    document.getElementById('strategySelect').disabled = busy;
+    applyStrategy.disabled = busy;
+    testBtn.disabled = busy && !testing;
+    if (busy) {
+        powerLabel.textContent = 'Подождите';
+        statusText.textContent = testing ? 'Проверяем стратегии…' : 'Применяем стратегию…';
+        document.getElementById('connectionHint').hidden = true;
+    }
+}
+async function refreshAfterStrategy() {
+    setStrategyBusy(false);
+    await loadSettings();
+    await pollStatus();
+}
 if (applyStrategy) applyStrategy.addEventListener('click', async () => {
-    const name = document.getElementById('strategySelect')?.value;
-    if (!name) return;
+    const name = document.getElementById('strategySelect').value;
+    if (!name || strategyBusy) return;
+    setStrategyBusy(true);
+    applyStrategy.textContent = 'Применяем…';
     try {
-        const saved = await window.electronAPI.setStrategy(name);
-        document.getElementById('currentStrategy').textContent = 'Текущая: ' + saved;
-        notify('Стратегия сохранена. Перезапустите защиту для применения.');
+        const result = await window.electronAPI.setStrategy(name);
+        notify(result.running ? 'Применена стратегия ' + result.selected : 'При следующем включении будет использована ' + result.selected);
     } catch (error) { notify(error.message); }
+    finally {
+        applyStrategy.textContent = 'Применить';
+        await refreshAfterStrategy();
+    }
 });
 
 const diagBtn = document.getElementById('diagBtn');
@@ -234,12 +290,19 @@ if (removeFoundBtn) removeFoundBtn.addEventListener('click', async () => {
 btn.addEventListener('click', toggleState);
 document.getElementById('minimizeBtn').addEventListener('click',() => window.electronAPI?.minimizeApp());
 if (closeBtn) closeBtn.addEventListener('click', () => { if (window.electronAPI) window.electronAPI.closeApp(); else window.close(); });
+const exitBtn = document.getElementById('exitBtn');
+if (exitBtn && window.electronAPI?.exitApp) exitBtn.addEventListener('click', async () => {
+    exitBtn.disabled = true;
+    try { const result = await window.electronAPI.exitApp(); if (!result.success) notify(result.message); }
+    catch (error) { notify(error.message); }
+    finally { exitBtn.disabled = false; }
+});
 if (adminBtn) adminBtn.addEventListener('click', openAdminPanel);
 if (closeAdminBtn) closeAdminBtn.addEventListener('click', closeAdminPanel);
 
 if (downloadZapretBtn) downloadZapretBtn.addEventListener('click', async () => {
     const span = downloadZapretBtn.querySelector('span'), o = span.textContent; span.textContent = 'Загружаем…'; downloadZapretBtn.disabled = true;
-    try { const r = await window.electronAPI.downloadZapret(); if (r.success) { span.textContent = 'Готово'; setTimeout(() => { span.textContent = o; downloadZapretBtn.disabled = false; }, 2500); notify(r.message); } else { span.textContent = 'Ошибка'; setTimeout(() => { span.textContent = o; downloadZapretBtn.disabled = false; }, 3000); notify(r.message); } }
+    try { const r = await window.electronAPI.downloadZapret(); if (r.success) { await loadSettings(); span.textContent = 'Готово'; setTimeout(() => { span.textContent = o; downloadZapretBtn.disabled = false; }, 2500); notify(r.message); } else { span.textContent = 'Ошибка'; setTimeout(() => { span.textContent = o; downloadZapretBtn.disabled = false; }, 3000); notify(r.message); } }
     catch (e) { span.textContent = 'Ошибка'; setTimeout(() => { span.textContent = o; downloadZapretBtn.disabled = false; }, 3000); notify('Критическая ошибка: ' + e.message); }
 });
 
@@ -253,6 +316,7 @@ if (updateBtn) updateBtn.addEventListener('click', async () => {
 
 // Обновление Godji через GitHub Releases
 if (updateAppBtn) updateAppBtn.addEventListener('click', async () => {
+    if (testing) return notify('Дождитесь окончания теста стратегий.');
     const span = updateAppBtn.querySelector('span'), o = span.textContent; span.textContent = 'Проверяем…'; updateAppBtn.disabled = true;
     try {
         const r = await window.electronAPI.checkAppUpdate();
@@ -269,7 +333,7 @@ if (updateAppBtn) updateAppBtn.addEventListener('click', async () => {
                 testProgressFill.style.width = '0%'; testProgressText.textContent = 'Загружаем…';
                 const res = await window.electronAPI.applyAppUpdate();
                 appUpdating = false; testProgressContainer.style.display = 'none';
-                if (res.success) { notify(res.message); if (window.electronAPI) window.electronAPI.closeApp(); }
+                if (res.success) { notify(res.message); await window.electronAPI.exitApp(); }
                 else { notify(`❌ ${res.message}`); span.textContent = 'Ошибка'; }
             } else { span.textContent = 'Есть обновление'; }
         }
@@ -286,16 +350,41 @@ if (window.electronAPI && window.electronAPI.onAppUpdateProgress) {
     });
 }
 
-let testProgressOff, testCompleteOff;
-function releaseTestListeners() {testProgressOff?.();testCompleteOff?.();testProgressOff = null;testCompleteOff = null;}
 if (testBtn) testBtn.addEventListener('click', async () => {
-    releaseTestListeners();
-    const span = testBtn.querySelector('span'), o = span.textContent; span.textContent = 'Идёт тест…'; testBtn.disabled = true;
-    testProgressContainer.style.display = 'block'; testProgressFill.style.width = '0%'; testProgressText.textContent = '0%';
-    testProgressOff = window.electronAPI.onTestProgress((p) => { testProgressFill.style.width = p + '%'; testProgressText.textContent = p + '%'; });
-    testCompleteOff = window.electronAPI.onTestComplete((r) => { releaseTestListeners(); testProgressContainer.style.display = 'none'; if (r.success) { notify(`✅ Тестирование завершено!\n\nЛучший протокол: ${r.bestConfig}\n\nКнопка Godji теперь использует его.`); span.textContent = 'Тест завершён'; } else { notify(`❌ ${r.message}`); span.textContent = 'Ошибка'; } setTimeout(() => { span.textContent = o; testBtn.disabled = false; }, 3000); });
-    try { const r = await window.electronAPI.runTests(); if (!r.success) { releaseTestListeners(); testProgressContainer.style.display = 'none'; notify(`❌ ${r.message}`); span.textContent = 'Ошибка'; setTimeout(() => { span.textContent = o; testBtn.disabled = false; }, 3000); } }
-    catch (e) { releaseTestListeners(); testProgressContainer.style.display = 'none'; notify('Ошибка: ' + e.message); span.textContent = 'Ошибка'; setTimeout(() => { span.textContent = o; testBtn.disabled = false; }, 3000); }
+    const span = testBtn.querySelector('span');
+    if (testing) {
+        testBtn.disabled = true;
+        span.textContent = 'Завершаем…';
+        try { await window.electronAPI.cancelTests(); }
+        catch (error) { notify(error.message); testBtn.disabled = false; }
+        return;
+    }
+    if (strategyBusy || appUpdating) return;
+    testing = true;
+    setStrategyBusy(true);
+    span.textContent = 'Отменить тест';
+    testProgressContainer.style.display = 'block';
+    testProgressFill.style.width = '0%';
+    testProgressText.textContent = 'Подготовка…';
+    const unsubscribeProgress = window.electronAPI.onTestProgress(({index, total, strategy}) => {
+        testProgressFill.style.width = Math.round(index / total * 100) + '%';
+        testProgressText.textContent = (index + 1) + ' из ' + total + ' · ' + strategy;
+    });
+    const unsubscribeComplete = window.electronAPI.onTestComplete(finish);
+    async function finish(result) {
+        unsubscribeProgress();
+        unsubscribeComplete();
+        testing = false;
+        testProgressContainer.style.display = 'none';
+        span.textContent = 'Протестировать стратегии';
+        const action = result.running ? 'Применена стратегия ' : 'Выбрана стратегия для следующего запуска ';
+        notify(result.success ? action + result.bestConfig : result.message);
+        await refreshAfterStrategy();
+    }
+    try {
+        const result = await window.electronAPI.runTests();
+        if (!result.success) await finish(result);
+    } catch (error) { await finish({success:false, message:error.message}); }
 });
 
 const statusPoller = window.createActivityPoller({poll:pollStatus,visible:() => !document.hidden && document.hasFocus(),interval:() => adminPanel.classList.contains('active') ? 15000 : 10000});
@@ -308,8 +397,42 @@ document.addEventListener('visibilitychange',updateActivity);
 window.addEventListener('focus',updateActivity);
 window.addEventListener('blur',updateActivity);
 window.addEventListener('pagehide',() => statusPoller.stop());
-container.addEventListener('animationend',event => {if(event.animationName === 'coreIgnition') container.classList.remove('ignition');});
 updateActivity();
+window.electronAPI?.onBackgroundChange?.(state => {
+    if (state.profile) showProfile(state.profile);
+    void pollStatus();
+});
+window.electronAPI?.onBackgroundNotice?.(notify);
+
+if (window.electronAPI?.startupStatus) {
+    const form = document.getElementById('startupForm');
+    const button = document.getElementById('saveStartup');
+    const fields = Object.fromEntries(['runAtLogin','startHidden','autoConnect'].map(key => [key, document.getElementById(key)]));
+    let canSchedule = false;
+    function renderStartup(settings) {
+        for (const [key, input] of Object.entries(fields)) input.checked = settings[key];
+        canSchedule = settings.canSchedule;
+        fields.runAtLogin.disabled = !canSchedule;
+        if (!canSchedule) document.getElementById('startupHint').textContent = 'Автозапуск Windows доступен в собранной версии Godji.';
+        form.hidden = false;
+    }
+    window.electronAPI.startupStatus().then(renderStartup).catch(error => notify(error.message));
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        const settings = Object.fromEntries(Object.entries(fields).map(([key, input]) => [key, input.checked]));
+        button.disabled = true;
+        for (const input of Object.values(fields)) input.disabled = true;
+        try {
+            renderStartup(await window.electronAPI.saveStartup(settings));
+            notify('Параметры запуска сохранены.');
+        } catch (error) { notify(error.message); }
+        finally {
+            button.disabled = false;
+            fields.runAtLogin.disabled = !canSchedule;
+            fields.startHidden.disabled = fields.autoConnect.disabled = false;
+        }
+    });
+}
 
 if(window.electronAPI?.deploymentInfo) window.electronAPI.deploymentInfo().then(info => {
     if(!info.clubMode) return;

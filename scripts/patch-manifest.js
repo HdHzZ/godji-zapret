@@ -1,5 +1,5 @@
-// afterPack-хук electron-builder: вшивает в собранный .exe манифест
-// requireAdministrator (двойной клик / запуск через шелл сразу просят UAC).
+// Открытие уже работающего окна из Shell выполняется без повышения прав.
+// Само подключение остаётся в основном процессе, запущенном администратором.
 // ВАЖНО: не импортируем JS-обёртку rcedit (она ломается на ESM/CJS),
 // а вызываем сам rcedit.exe из node_modules как внешнюю программу.
 const fs = require('fs');
@@ -45,8 +45,8 @@ module.exports = async function (context) {
   const exes = fs.readdirSync(dir).filter(f => f.toLowerCase().endsWith('.exe'));
   for (const exe of exes) {
     const full = path.join(dir, exe);
-    const r = spawnSync(bin, [full, '--set-requested-execution-level', 'requireAdministrator'], { windowsHide: true });
-    if (r.status === 0) console.log('✅ requireAdministrator вшит в', exe);
+    const r = spawnSync(bin, [full, '--set-requested-execution-level', 'asInvoker'], { windowsHide: true });
+    if (r.status === 0) console.log('✅ asInvoker вшит в', exe);
     else console.warn('⚠️ rcedit вернул код', r.status, 'для', exe, (r.stderr ? r.stderr.toString() : '').trim());
   }
 };

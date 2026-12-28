@@ -37,7 +37,11 @@ function buildHiddenStrategy(source, {coreDir}) {
     if (/^\s*call\s+(?:"[^"]*service\.bat"|service\.bat)\s+(?:status_zapret|check_updates|tcp_enable)\b/i.test(line)) continue;
     // Zapret 2's YouTube WS scripts load Lua paths relative to bin.
     if (/^\s*cd\s+\/d\s+"?%BIN%"?\s*$/i.test(line)) line = 'cd /d "%BIN%"';
-    if (/\bwinws(?:1|2)?\.exe\b/i.test(line) && /^\s*start\b/i.test(line)) line = line.replace(/\bstart\b/i, 'start /b /wait');
+    // Calling a console program directly in a batch file waits and preserves its exit code.
+    if (/^\s*start\b/i.test(line) && /\bwinws[12]?\.exe\b/i.test(line)) {
+      const direct = line.replace(/^\s*start\s+(?:"[^"]*"\s+)?(?:\/min\s+)?(?="%BIN%winws[12]?\.exe")/i, '');
+      line = direct === line ? line.replace(/\bstart\b/i, 'start /b /wait') : direct;
+    }
     result.push(line);
     // Upstream load_game_filter switches to CP437; our absolute paths are UTF-8.
     if (/^\s*call\s+(?:"[^"]*service\.bat"|service\.bat)\s+load_\w+\b/i.test(line)) result.push('chcp 65001 > nul');

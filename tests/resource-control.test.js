@@ -5,7 +5,6 @@ const fs = require('fs');
 const vm = require('vm');
 const {createOwnedProcesses} = require('../src/owned-processes');
 const {createActivityPoller} = require('../src/renderer/activity-poller');
-const {scopeProtocolTest} = require('../src/protocol-test');
 const {buildHiddenStrategy} = require('../src/core-layout');
 
 test('process discovery is shared and cached without spawning commands on every poll',async () => {
@@ -48,17 +47,13 @@ test('visibility poller schedules nothing while hidden and never overlaps reques
 });
 test('bat launcher waits for its child without monitoring loops or global TCP changes',() => {
   const result = buildHiddenStrategy('@echo off\ncall service.bat status_zapret\ncall service.bat check_updates\ncall service.bat load_game_filter\nstart "core" /min "%BIN%winws1.exe" --test',{coreDir:path.resolve('fixtures/core')});
-  assert(result.includes('start /b /wait'));assert(result.includes('load_game_filter'));
+  assert(result.includes('"%BIN%winws1.exe" --test'));
+  assert(!result.includes('start "core"'));
+  assert(result.includes('load_game_filter'));
   assert(!/tasklist|status_zapret|check_updates|tcp_enable|godjiwait/.test(result));
 });
 test('diagnostics do not change system networking and synchronous shell commands are absent',() => {
   const source = fs.readFileSync(path.join(__dirname,'../src/main.js'),'utf8');
   assert(!source.includes('execSync'));assert(!source.includes('netsh interface tcp set'));assert(!source.includes('/IM winws'));
   assert(source.includes('transparent: false'));assert(source.includes('requestSingleInstanceLock'));
-});
-test('protocol test termination and snapshots are confined to this copy of the engine',() => {
-  const source = '$rootDir = Split-Path $PSScriptRoot\n$targetDir = $rootDir\nGet-Process -Name "winws" -ErrorAction SilentlyContinue | Stop-Process -Force\nGet-CimInstance Win32_Process -Filter "Name=\'winws.exe\'"';
-  const scoped = scopeProtocolTest(source,{coreDir:path.resolve('my core'),strategiesDir:path.resolve('test configs')});
-  assert(scoped.includes('$_.Path -eq'));assert(scoped.includes('$_.ExecutablePath -eq'));assert(!scoped.includes('Get-Process -Name "winws"'));
-  assert.throws(() => scopeProtocolTest('unknown format',{coreDir:'x',strategiesDir:'y'}));
 });

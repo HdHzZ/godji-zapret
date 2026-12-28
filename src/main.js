@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell, net, screen, dialog, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, net, screen, dialog, clipboard, Tray, Menu, nativeImage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const https = require('https');
@@ -7,8 +7,12 @@ const os = require('os');
 const { spawn, exec, execFile } = require('child_process');
 const extractZip = require('extract-zip');
 const {ENGINE_NAMES, inspectCore, findCoreRoot, buildHiddenStrategy} = require('./core-layout');
+const {ensureServiceStopped, waitForStableCore, changeStrategy} = require('./core-runtime');
+const {testStrategies} = require('./protocol-test');
 const {createController, gameModes} = require('./automation/controller');
 const {createLocalSession} = require('./automation/local-session');
+const {logonArgument, createLoginTask, createStartupSettings} = require('./windows-startup');
+const {createWindowActivation} = require('./window-activation');
 
 // Opaque windows use the compositor. Opt in only for a broken GPU driver.
 if (process.env.GODJI_SOFTWARE_RENDERING === '1') app.disableHardwareAcceleration();
@@ -34,7 +38,8 @@ if (!clubDeployment && !fs.existsSync(zapretCoreDir)) fs.mkdirSync(zapretCoreDir
 const LISTS_DIR = path.join(zapretCoreDir, 'lists');
 const UTILS_DIR = path.join(zapretCoreDir, 'utils');
 const GAME_FLAG = path.join(UTILS_DIR, 'game_filter.enabled');
-const STRATEGY_FILE = path.join(zapretCoreDir, 'best-config.txt');
+const strategyFolder = path.join(userDataPath, 'settings');
+const STRATEGY_FILE = path.join(strategyFolder, clubDeployment ? `club-${clubDeployment.deploymentId}-strategy.txt` : 'strategy.txt');
 const IPSET_FILE = path.join(LISTS_DIR, 'ipset-all.txt');
 const IPSET_BACKUP = IPSET_FILE + '.backup';
 const IPSET_MARKER = '203.0.113.113/32';
@@ -65,13 +70,22 @@ function logStartup(msg) {
 // ==========================================
 // АДМИН + АВТО-РЕСТАРТ + ЛОГ
 // ==========================================
-async function isAdmin() {try {await execute('net.exe',['session']);return true;}catch{return false;}}
+async function isAdmin() {
+  const command = 'if (([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 0 } else { exit 1 }';
+  try { await execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command]); return true; }
+  catch { return false; }
+}
 async function ensureAdmin() {
   if (await isAdmin()) return true;
+  if (process.argv.includes(logonArgument) || process.argv.includes('--godji-elevated')) {
+    logStartup('Запуск требует прав администратора Windows.');
+    app.exit(1);
+    return false;
+  }
   const quote = value => "'" + value.replace(/'/g,"''") + "'";
-  const args = process.argv.slice(1);
-  const argumentList = args.length ? ' -ArgumentList @(' + args.map(quote).join(',') + ')' : '';
-  const command = 'Start-Process -FilePath ' + quote(process.execPath) + argumentList + ' -WorkingDirectory ' + quote(appDir) + ' -Verb RunAs -WindowStyle Hidden';
+  const args = isDev ? [`"${path.resolve(appDir)}"`, '--godji-elevated'] : ['--godji-elevated'];
+  const argumentList = ' -ArgumentList @(' + args.map(quote).join(',') + ')';
+  const command = 'Start-Process -FilePath ' + quote(process.execPath) + argumentList + ' -WorkingDirectory ' + quote(appDir) + ' -Verb RunAs';
   const helper = spawn('powershell.exe',['-NoProfile','-NonInteractive','-Command',command],{detached:true,windowsHide:true,stdio:'ignore'});
   helper.on('error',error => logStartup(error.message));helper.unref();
   app.quit();return false;
@@ -104,8 +118,8 @@ const {createOwnedProcesses,execute} = require('./owned-processes');
 const zapretProcesses = createOwnedProcesses({executables:ENGINE_NAMES.map(name => path.join(zapretCoreDir,'bin',name))});
 async function checkZapretRunning() {return (await zapretProcesses.list()).length > 0;}
 let startedCore;
-async function zapretStatus() {
-  const ids = await zapretProcesses.list();
+async function zapretStatus(options) {
+  const ids = await zapretProcesses.list(options);
   const runningStrategy = ids.some(pid => startedCore?.ids.includes(pid)) ? startedCore.strategy : null;
   return {running: ids.length > 0, runningStrategy};
 }
@@ -261,56 +275,67 @@ async function checkForUpdates() {
 // ==========================================
 // ТЕСТ ПРОТОКОЛОВ
 // ==========================================
-let testTotal = 0, testFinished = false, testTimer = null, testProcess = null;
-function readBestFromResultsFile() { try { const dir = path.join(zapretCoreDir, 'utils', 'test results'); if (!fs.existsSync(dir)) return null; const f = fs.readdirSync(dir).filter(x => x.startsWith('test_results_')).sort(); if (!f.length) return null; const m = fs.readFileSync(path.join(dir, f[f.length - 1]), 'utf8').match(/Best strategy:\s*(.+)/i); return m ? m[1].trim() : null; } catch (e) { return null; } }
-function finishTest(best) {
-  if (testFinished) return; testFinished = true; if (testTimer) { clearTimeout(testTimer); testTimer = null; }
-  if (!best) best = readBestFromResultsFile(); if (!best) best = 'general.bat'; saveBestConfig(best);
-  if (mainWindow) { mainWindow.webContents.send('test-progress', 100); mainWindow.webContents.send('test-complete', { success: true, bestConfig: best, message: `Лучший протокол: ${best}` }); }
-  console.log('✅ Тесты завершены. Лучший конфиг:', best);
-}
-function runTests() {
-  if(coreUpdatePending || protectionOperation) return {success:false,message:'Дождитесь завершения обновления ядра или переключения защиты.'};
-  if(testProcess) return {success:false,message:'Тест уже выполняется.'};
-  const original = path.join(zapretCoreDir,'utils','test zapret.ps1');
-  if(!fs.existsSync(original)) return {success:false,message:'Сначала скачайте ядро Zapret.'};
-  const strategiesDir = path.join(runDir,'test-strategies'); fs.mkdirSync(strategiesDir,{recursive:true});
-  let script = path.join(runDir,'protocol-test.ps1');
+let testProcess = null;
+async function switchStrategy(name, signal) {
+  const {list, current} = listStrategies();
+  const candidates = signal ? automationStrategies().list : [];
+  if (signal && !candidates.length) throw Error('Нет установленных стратегий для проверки.');
+  if (!signal && !list.includes(name)) throw Error('Стратегия отсутствует в установленном ядре.');
+  const {running, runningStrategy} = await zapretStatus({fresh:true});
+  const previous = runningStrategy || current;
+  if (running && !list.includes(previous)) throw Error('Не удалось определить прежнюю стратегию. Сначала выключите Zapret.');
+  if (running || signal) await checkCoreConflicts();
+  signal?.throwIfAborted();
+  const select = signal ? () => testStrategies({
+    names: candidates, current, signal,
+    start: async candidate => (await startCore(candidate)).ids,
+    stop: stopCore,
+    alive: async ids => (await zapretProcesses.list({fresh:true})).some(pid => ids.includes(pid)),
+    progress: (index, total, strategy) => sendToWindow('test-progress', {index, total, strategy}),
+    log: message => logStartup('Тест: ' + message)
+  }) : () => name;
   try {
-    for(const name of listStrategies().list) buildHiddenBat(name,path.join(strategiesDir,name));
-    const {engineName} = inspectCore(zapretCoreDir);
-    const source = require('./protocol-test').scopeProtocolTest(fs.readFileSync(original,'utf8'),{coreDir:zapretCoreDir,strategiesDir,engineName});
-    fs.writeFileSync(script,'\ufeff' + source);
-  } catch(error) {return {success:false,message:error.message};}
-  if (!fs.existsSync(script)) return { success: false, message: 'test zapret.ps1 не найден. Сначала «СКАЧАТЬ ZAPRET».' };
-  testTotal = 0; testFinished = false; if (testTimer) clearTimeout(testTimer);
-  const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `[Console]::Out.AutoFlush = $true; $ProgressPreference = 'SilentlyContinue'; & '${script.replace(/'/g,"''")}'`], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-  testProcess = ps;
-  ps.stdin.on('error', () => {}); ps.stdin.write('1\n'); ps.stdin.write('1\n'); ps.stdin.end();
-  function failTest(message) {
-    if(testFinished) return;
-    testFinished = true;clearTimeout(testTimer);testTimer = null;
-    if(mainWindow) mainWindow.webContents.send('test-complete',{success:false,message});
+    const selected = await changeStrategy({
+      previous, running, select, start:startCore, stop:stopCore,
+      save: selected => {
+        signal?.throwIfAborted();
+        setStrategy(selected);
+      }
+    });
+    protectionError = '';
+    logStartup('Стратегия ' + (running ? 'применена: ' : 'сохранена: ') + selected);
+    return {selected, running};
+  } catch (error) {
+    if (running && startedCore?.strategy === previous) protectionError = '';
+    logStartup('Смена стратегии: ' + error.message);
+    throw error;
+  } finally {
+    zapretProcesses.invalidate();
+    void refreshTray();
   }
-  testTimer = setTimeout(() => { failTest('Время теста истекло. Попробуйте другую стратегию вручную.'); try {ps.kill();} catch {} zapretProcesses.stop().catch(error => logStartup(error.message)); }, 12 * 60 * 1000);
-  ps.stdout.on('data', (data) => {
-    const text = data.toString(); process.stdout.write(text);
-    const tot = text.match(/Total configs:\s*(\d+)/); if (tot) testTotal = parseInt(tot[1]);
-    const re = /\[\s*(\d+)\s*\/\s*(\d+)\s*\]/g; let m;
-    while ((m = re.exec(text)) !== null) { const n = parseInt(m[1]); const t = parseInt(m[2]) || testTotal || 20; testTotal = t; if (mainWindow) mainWindow.webContents.send('test-progress', Math.max(0, Math.min(99, Math.round(((n - 1) / t) * 100)))); }
-    const bm = text.match(/Best config:\s*(.+)/); if (bm) { try { ps.kill(); } catch (e) {} finishTest(bm[1].trim()); }
-  });
-  ps.stderr.on('data', (data) => process.stderr.write(data));
-  ps.on('close', code => {testProcess = null;zapretProcesses.invalidate();if(code === 0) finishTest(null);else failTest('Тест завершился с ошибкой. Проверьте журнал запуска.');});
-  ps.on('error', error => {testProcess = null;failTest('Ошибка запуска: ' + error.message);});
-  return { success: true, message: 'Тесты запущены' };
 }
-function saveBestConfig(name) { fs.writeFileSync(path.join(zapretCoreDir, 'best-config.txt'), name); }
+
+function runTests() {
+  const cancellation = new AbortController();
+  const timer = setTimeout(() => cancellation.abort(Error('Истекло время проверки стратегий.')), 12 * 60 * 1000);
+  const done = switchStrategy(null, cancellation.signal)
+    .then(({selected, running}) => ({success:true, bestConfig:selected, running}))
+    .catch(error => ({success:false, message:error.message}))
+    .then(result => {
+      clearTimeout(timer);
+      testProcess = null;
+      sendToWindow('test-complete', result);
+      void refreshTray();
+    });
+  testProcess = {cancellation, done};
+  return {success:true};
+}
 
 // ==========================================
 // СКРЫТЫЙ ЗАПУСК Zapret 1 / 2
 // ==========================================
-function buildHiddenBat(configName,destination = path.join(runDir,'_godji_copy.bat')) {
+function buildHiddenBat(configName) {
+  const destination = path.join(runDir, '_godji_copy.bat');
   const text = buildHiddenStrategy(fs.readFileSync(path.join(zapretCoreDir,configName),'utf8'),{coreDir:zapretCoreDir});
   fs.writeFileSync(destination,text);
   return destination;
@@ -318,27 +343,66 @@ function buildHiddenBat(configName,destination = path.join(runDir,'_godji_copy.b
 function runHiddenBat(batch) {
   const log = fs.openSync(path.join(runDir,'_godji_run.log'),'w');
   let child;
-  try {child = spawn('cmd.exe',['/d','/s','/c', '""' + batch + '""'],{windowsVerbatimArguments:true,windowsHide:true,detached:true,stdio:['ignore',log,log]});}
+  try {
+    // A detached cmd has no console for chcp and misreads UTF-8 paths on Windows.
+    child = spawn('cmd.exe', ['/d','/s','/c', '""' + batch + '""'], {
+      cwd:zapretCoreDir, windowsVerbatimArguments:true, windowsHide:true, stdio:['ignore',log,log]
+    });
+  }
   finally {fs.closeSync(log);}
-  child.on('error',error => logStartup('Core launch: ' + error.message));child.unref();
-  return new Promise((resolve,reject) => {child.once('spawn',resolve);child.once('error',reject);});
+  child.unref();
+  return new Promise((resolve,reject) => {
+    child.once('spawn', () => resolve(child));
+    child.once('error', reject);
+  });
+}
+async function checkCoreConflicts() {
+  inspectCore(zapretCoreDir);
+  await ensureServiceStopped(execute);
+  if ((await zapretProcesses.foreign()).length) throw Error('Запущена другая копия Zapret. Сначала выключите её, чтобы подключить Godji.');
+}
+async function stopCore() {
+  const before = startedCore;
+  startedCore = undefined;
+  try { await zapretProcesses.stop(); }
+  catch (error) { startedCore = before; throw error; }
+  return true;
+}
+async function startCore(name) {
+  if (!listStrategies().list.includes(name)) throw Error('Стратегия отсутствует в установленном ядре.');
+  const launcher = await runHiddenBat(buildHiddenBat(name));
+  let ids;
+  try {
+    ids = await waitForStableCore({processes:zapretProcesses, launcher, strategy:name});
+  } catch (error) {
+    if (launcher.exitCode == null && !launcher.signalCode) launcher.kill();
+    await stopCore();
+    throw error;
+  }
+  const session = {ids, strategy:name};
+  startedCore = session;
+  const onExit = code => {
+    if (startedCore !== session) return;
+    zapretProcesses.invalidate();
+    void checkZapretRunning().then(running => {
+      if (running || startedCore !== session) return;
+      startedCore = undefined;
+      protectionError = 'Ядро Zapret остановилось. Стратегия «' + name + '», код ' + code + '. Проверьте журнал запуска или выберите другую стратегию.';
+      logStartup(protectionError);
+      void refreshTray();
+    }).catch(error => logStartup(error.message));
+  };
+  if (launcher.exitCode != null || launcher.signalCode) onExit(launcher.exitCode);
+  else launcher.once('exit', onExit);
+  return session;
 }
 async function runZapretService(enabled) {
-  if (!enabled) {await zapretProcesses.stop();startedCore = undefined;return true;}
+  if (!enabled) return stopCore();
   if (coreUpdatePending || testProcess) throw Error('Дождитесь завершения обновления ядра или теста стратегий.');
   if ((await zapretProcesses.list({fresh:true})).length) return true;
-  if ((await zapretProcesses.foreign()).length) throw Error('Запущен другой экземпляр Zapret. Godji не будет останавливать его или запускать второй фильтр. Сначала выключите другой экземпляр.');
-  inspectCore(zapretCoreDir);
-  const cfg = path.join(zapretCoreDir,'best-config.txt');
-  const name = fs.existsSync(cfg) ? fs.readFileSync(cfg,'utf8').trim() || 'general.bat' : 'general.bat';
-  if (path.basename(name) !== name || !name.toLowerCase().endsWith('.bat') || !fs.existsSync(path.join(zapretCoreDir,name))) return false;
-  await runHiddenBat(buildHiddenBat(name));
-  for (let attempt = 0; attempt < 5; attempt++) {
-    await new Promise(resolve => setTimeout(resolve,350));
-    const ids = await zapretProcesses.list({fresh:true});
-    if (ids.length) {startedCore = {ids, strategy: name};return true;}
-  }
-  return false;
+  await checkCoreConflicts();
+  await startCore(listStrategies().current);
+  return true;
 }
 
 // ==========================================
@@ -419,13 +483,34 @@ function listStrategies() {
   let files = []; try { files = fs.readdirSync(zapretCoreDir).filter(f => f.toLowerCase().endsWith('.bat')); } catch (e) {}
   files = files.filter(f => { const l = f.toLowerCase(); return !l.startsWith('service') && l !== '_godji_run.bat' && l !== '_godji_copy.bat'; });
   files.sort((a, b) => a.replace(/\d+/g, m => m.padStart(8, '0')).localeCompare(b.replace(/\d+/g, m => m.padStart(8, '0'))));
-  let current = 'general.bat'; const cfg = path.join(zapretCoreDir, 'best-config.txt'); if (fs.existsSync(cfg)) { const v = fs.readFileSync(cfg, 'utf8').trim(); if (v) current = v; }
+  const saved = readOptionalFile(STRATEGY_FILE)?.toString('utf8').trim();
+  const current = files.find(file => file.toLowerCase() === saved?.toLowerCase()) || 'general.bat';
   return { list: files, current };
 }
 function setStrategy(name) {
   if (!listStrategies().list.includes(name)) throw Error('Стратегия отсутствует в установленном ядре.');
-  fs.writeFileSync(STRATEGY_FILE, name);
+  fs.mkdirSync(strategyFolder, {recursive: true});
+  const pending = STRATEGY_FILE + '.tmp';
+  fs.writeFileSync(pending, name);
+  fs.renameSync(pending, STRATEGY_FILE);
   return name;
+}
+function migrateStrategy() {
+  if (fs.existsSync(STRATEGY_FILE)) return;
+  const candidates = [path.join(zapretCoreDir, 'best-config.txt')];
+  if (clubDeployment && fs.existsSync(clubDeployment.cacheRoot)) {
+    const previous = fs.readdirSync(clubDeployment.cacheRoot, {withFileTypes: true})
+      .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+      .map(entry => path.join(clubDeployment.cacheRoot, entry.name, 'zapret-core', 'best-config.txt'))
+      .flatMap(file => { try { const stat = fs.lstatSync(file); return stat.isFile() ? [{file, time:stat.mtimeMs}] : []; } catch { return []; } })
+      .sort((a, b) => b.time - a.time);
+    candidates.push(...previous.map(entry => entry.file));
+  }
+  const {list} = listStrategies();
+  for (const file of candidates) {
+    const name = readOptionalFile(file)?.toString('utf8').trim();
+    if (list.includes(name)) { setStrategy(name); return; }
+  }
 }
 function automationStrategies() {
   const {list, current} = listStrategies();
@@ -466,7 +551,7 @@ const controller = createController({
   isBusy: () => Boolean(coreUpdatePending || testProcess || protectionOperation),
   clubMode: Boolean(clubDeployment),
   logError: logStartup,
-  onMutation: () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('automation-change'); },
+  onMutation: () => { sendToWindow('automation-change'); void refreshTray(); },
   api: {
     deployment: () => ({appVersion: app.getVersion(), coreVersion: readVersionFile(), clubMode: Boolean(clubDeployment), revision: clubDeployment?.revision || null}),
     strategies: automationStrategies,
@@ -505,26 +590,173 @@ const controller = createController({
   }
 });
 const automation = createLocalSession(controller.dispatch);
+const startup = createStartupSettings({
+  directory: userDataPath, canSchedule: app.isPackaged && process.platform === 'win32',
+  configureLogin: createLoginTask({executable:app.getPath('exe'), execute, delayed:Boolean(clubDeployment)}),
+  logError: logStartup
+});
+const launchedAtLogin = process.argv.includes(logonArgument);
+let foregroundRequested = !launchedAtLogin;
+const activation = createWindowActivation(userDataPath, revealWindow);
 let mainWindow;
+let primary = false, quitAllowed = false, exiting = false;
+let tray, trayTimer, trayRefresh;
+let protectionOperation = null;
+let protectionError = '';
+let currentTrayState;
+
+function sendToWindow(channel, payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
+}
+function revealWindow() {
+  foregroundRequested = true;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
 function createWindow() {
   const area = screen.getPrimaryDisplay().workAreaSize;
-  mainWindow = new BrowserWindow({ width: Math.min(480,area.width - 24), height: Math.min(680,area.height - 24), frame: false, transparent: false, backgroundColor: '#11161d', maximizable: false, resizable: false, hasShadow: false, webPreferences: { preload: path.join(__dirname, 'preload.js'), nodeIntegration: false, contextIsolation: true, backgroundThrottling: true } });
+  mainWindow = new BrowserWindow({ width: Math.min(480,area.width - 24), height: Math.min(680,area.height - 24), frame: false, show: false, transparent: false, backgroundColor: '#080c17', maximizable: false, resizable: false, hasShadow: false, webPreferences: { preload: path.join(__dirname, 'preload.js'), nodeIntegration: false, contextIsolation: true, backgroundThrottling: true } });
+  mainWindow.on('close', event => { if (!quitAllowed) { event.preventDefault(); mainWindow.hide(); } });
+  mainWindow.once('ready-to-show', () => { if (foregroundRequested) revealWindow(); });
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html')); mainWindow.setMenuBarVisibility(false);
   mainWindow.webContents.once('did-finish-load',() => {try {os.setPriority(mainWindow.webContents.getOSProcessId(),os.constants.priority.PRIORITY_BELOW_NORMAL);} catch {}});
 }
+
+function trayImage(state) {
+  return nativeImage.createFromPath(path.join(__dirname, 'renderer', 'brand', `tray-${state}.png`));
+}
+function paintTray({state, profile, running}) {
+  if (!tray) return;
+  const label = {on:'Включено', off:'Выключено', error:'Ошибка'}[state];
+  const displayProfile = profile.replace(/[\x00-\x1f&]/g, ' ');
+  const menu = Menu.buildFromTemplate([
+    {label:`Godji Zapret · ${label}`, enabled:false},
+    {label:`Профиль: ${displayProfile}`, enabled:false},
+    {type:'separator'},
+    {label:'Открыть', click:revealWindow},
+    {label:running ? 'Отключить' : 'Включить', click:() => {
+      void controller.exclusive(() => setProtection(!running)).catch(error => sendToWindow('background-notice', error.message));
+    }},
+    {type:'separator'},
+    {label:'Выход', click:() => { void requestExit().then(result => { if (!result.success) dialog.showErrorBox('Godji Zapret', result.message); }); }}
+  ]);
+  const icon = trayImage(state);
+  if (!icon.isEmpty()) tray.setImage(icon);
+  tray.setToolTip(`Godji Zapret · ${label}\n${displayProfile}`.slice(0, 120));
+  tray.setContextMenu(menu);
+}
+async function refreshTray() {
+  if (testProcess) return;
+  if (trayRefresh) return trayRefresh;
+  trayRefresh = (async () => {
+    let running = currentTrayState?.running ?? false;
+    let state, message = protectionError;
+    try {
+      const [zapret, telegram] = await Promise.all([checkZapretRunning(), telegramProxy.status()]);
+      running = zapret || telegram.running;
+      const complete = zapret && telegram.ready && !telegram.error;
+      state = message || (running && !complete) ? 'error' : complete ? 'on' : 'off';
+    } catch (error) {
+      state = 'error';
+      message ||= 'Не удалось прочитать состояние подключения.';
+      logStartup('Проверка трея: ' + error.message);
+    }
+    const snapshot = {state, running, message, profile:listStrategies().current};
+    if (JSON.stringify(snapshot) !== JSON.stringify(currentTrayState)) {
+      currentTrayState = snapshot;
+      paintTray(snapshot);
+      sendToWindow('background-change', snapshot);
+    }
+  })().catch(error => logStartup('Обновление трея: ' + error.message)).finally(() => {trayRefresh = null;});
+  return trayRefresh;
+}
+function createTray() {
+  try {
+    tray = new Tray(trayImage('off'));
+    tray.on('double-click', revealWindow);
+    paintTray({state:'off', profile:listStrategies().current, running:false});
+  } catch (error) { logStartup('Трей недоступен: ' + error.message); }
+  trayTimer = setInterval(() => { void refreshTray(); }, 15000);
+  trayTimer.unref();
+}
+function setProtection(enabled) {
+  if (typeof enabled !== 'boolean') return {success:false, message:'Некорректная команда.'};
+  if (protectionOperation) return {success:false, message:'Дождитесь завершения предыдущей операции.'};
+  protectionError = '';
+  protectionOperation = (async () => {
+    const failures = [];
+    try {
+      if (!await runZapretService(enabled)) throw Error('Zapret не запустился. Проверьте ядро и стратегию.');
+    } catch (error) { failures.push(error.message); }
+    if (!enabled || !failures.length) {
+      try {
+        const telegram = await telegramProxy.action(enabled ? 'start' : 'stop');
+        if (!telegram.success) failures.push(telegram.message || 'Ошибка Telegram-прокси.');
+      } catch (error) { failures.push(error.message); }
+    }
+    if (enabled && !failures.length && !await checkZapretRunning()) {
+      failures.push(protectionError || 'Ядро завершилось во время запуска Telegram. Проверьте стратегию Zapret.');
+    }
+    protectionError = failures.join('\n');
+    if (protectionError) logStartup(protectionError);
+    if (trayRefresh) await trayRefresh;
+    await refreshTray();
+    return {success:!protectionError, message:protectionError};
+  })().finally(() => { protectionOperation = null; });
+  return protectionOperation;
+}
+async function requestExit() {
+  if (exiting) return {success:false, message:'Godji уже завершает работу.'};
+  exiting = true;
+  try {
+    if (testProcess) {
+      testProcess.cancellation.abort(Error('Тест прерван при выходе.'));
+      await testProcess.done;
+    }
+    if (protectionOperation) {
+      await protectionOperation;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    const stopped = await controller.exclusive(() => setProtection(false));
+    if (!stopped.success) return stopped;
+    quitAllowed = true;
+    await Promise.all([activation.stop(), automation.stop()]);
+    app.quit();
+    return stopped;
+  } catch (error) { return {success:false, message:error.message}; }
+  finally { exiting = false; }
+}
+
 app.whenReady().then(async () => {
+  if (!launchedAtLogin && await activation.request()) { app.quit(); return; }
+  const preferences = startup.status();
+  if (launchedAtLogin && !preferences.runAtLogin) { app.quit(); return; }
   if (!await ensureAdmin()) return;
   if (!app.requestSingleInstanceLock()) {app.quit();return;}
-  app.on('second-instance',() => {if(mainWindow){if(mainWindow.isMinimized())mainWindow.restore();mainWindow.focus();}});
+  primary = true;
+  foregroundRequested ||= !preferences.startHidden;
+  app.on('second-instance', (_event, argv) => {if (!argv?.includes(logonArgument)) revealWindow();});
+  try { await activation.listen(); } catch (error) {logStartup('Открытие из Shell: ' + error.message);}
   try {os.setPriority(process.pid,os.constants.priority.PRIORITY_BELOW_NORMAL);} catch {}
   if(clubDeployment) await prepareClubCore(clubDeployment);
   try { patchForClub(); } catch (e) {}
+  migrateStrategy();
   if (app.isPackaged) {
     try { app.setLoginItemSettings({ openAtLogin: false, name: 'GodjiZapret' }); } catch (e) {}
   }
   logStartup('app ready -> creating window');
   createWindow();
-}).catch(error => {logStartup(error.stack || error.message);app.quit();});
+  createTray();
+  if (preferences.autoConnect) await controller.exclusive(() => setProtection(true));
+  else await refreshTray();
+}).catch(error => {
+  logStartup(error.stack || error.message);
+  quitAllowed = true;
+  if (!launchedAtLogin) dialog.showErrorBox('Godji Zapret', error.message);
+  app.quit();
+});
 
 // ==========================================
 // IPC
@@ -549,14 +781,28 @@ localAutomationIpc('automation-copy', () => {
   clipboard.writeText(JSON.stringify({mcpServers: {godji: {command: 'node', args: [bridge, 'mcp'], env: automation.connection()}}}, null, 2));
   return true;
 });
-app.on('before-quit', () => { void automation.stop(); });
+localAutomationIpc('startup-status', startup.status);
+localAutomationIpc('startup-save', startup.save);
+localAutomationIpc('exit-app', requestExit);
+app.on('before-quit', event => {
+  if (primary && !quitAllowed) {
+    event.preventDefault();
+    void requestExit().then(result => { if (!result.success) sendToWindow('background-notice', result.message); });
+    return;
+  }
+  if (!primary) return;
+  clearInterval(trayTimer);
+  tray?.destroy();
+  void activation.stop();
+  void automation.stop();
+});
 
 exclusiveIpc('download-zapret', downloadAndExtractZapret);
 ipcMain.handle('check-updates', () => checkForUpdates());
 exclusiveIpc('run-tests', runTests);
 ipcMain.handle('get-deployment-info',() => ({clubMode:!!clubDeployment,revision:clubDeployment?.revision || null}));
 ipcMain.handle('get-app-version',() => app.getVersion());
-ipcMain.handle('check-status',async () => ({running:await checkZapretRunning()}));
+ipcMain.handle('check-status',async () => ({running:await checkZapretRunning(), error:protectionError, profile:listStrategies().current}));
 ipcMain.handle('get-game-filter', () => getGameFilter());
 exclusiveIpc('set-game-filter', setGameFilter);
 ipcMain.handle('get-ipset-status', () => getIpsetStatus());
@@ -565,26 +811,21 @@ exclusiveIpc('update-ipset', updateIpset);
 ipcMain.handle('update-hosts', () => updateHosts());
 ipcMain.handle('run-diagnostics', () => runDiagnostics());
 ipcMain.handle('list-strategies', () => listStrategies());
-exclusiveIpc('set-strategy', setStrategy);
+exclusiveIpc('set-strategy', name => switchStrategy(name));
+ipcMain.handle('cancel-tests', () => testProcess?.cancellation.abort(Error('Тест отменён.')));
 exclusiveIpc('remove-zapret-service', removeZapretService);
 ipcMain.handle('scan-services', () => scanServices());
 exclusiveIpc('remove-services', removeServices);
 ipcMain.handle('check-app-update', () => checkAppUpdate());
 exclusiveIpc('apply-app-update', () => applyAppUpdate((pct) => { if (mainWindow) mainWindow.webContents.send('app-update-progress', pct); }));
-let protectionOperation = null;
-exclusiveIpc('toggle-zapret', enabled => {
-  if (typeof enabled !== 'boolean') return {success:false,message:'Некорректная команда'};
-  if (protectionOperation) return {success:false,message:'Дождитесь завершения предыдущей операции'};
-  protectionOperation = (async () => {
-    const zapretOk = await runZapretService(enabled);
-    const telegram = await telegramProxy.action(enabled ? 'start' : 'stop');
-    return {success:zapretOk && telegram.success, message:!zapretOk ? 'Не удалось запустить Zapret: проверьте ядро и стратегию.' : (telegram.message || ''), telegram:telegram.state};
-  })().finally(() => { protectionOperation = null; });
-  return protectionOperation;
-});
+exclusiveIpc('toggle-zapret', setProtection);
 ipcMain.handle('telegram-status', () => telegramProxy.status());
-exclusiveIpc('telegram-action', action => telegramProxy.action(action));
+exclusiveIpc('telegram-action', async action => {
+  const result = await telegramProxy.action(action);
+  if (result.success && ['start','stop','restart'].includes(action)) protectionError = '';
+  void refreshTray();
+  return result;
+});
 ipcMain.on('open-admin-panel', () => {});
 ipcMain.on('minimize-app',() => mainWindow?.minimize());
-ipcMain.on('close-app', () => app.quit());
-app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+ipcMain.on('close-app', () => mainWindow?.close());

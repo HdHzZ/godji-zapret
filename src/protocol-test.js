@@ -1,16 +1,64 @@
-const path = require('path');
-function scopeProtocolTest(source, {coreDir, strategiesDir, engineName = 'winws1.exe'}) {
-  if (!require('./core-layout').ENGINE_NAMES.includes(engineName)) throw Error('Неизвестное ядро для теста стратегий.');
-  const quote = value => "'" + value.replace(/'/g,"''") + "'";
-  const executable = quote(path.join(coreDir,'bin',engineName));
-  const getProcess = /Get-Process -Name "winws(?:2)?"(?:, "winws2")? -ErrorAction SilentlyContinue/g;
-  const getSnapshot = /Get-CimInstance Win32_Process -Filter "Name='winws(?:2)?\.exe'"/g;
-  // Fail closed on new upstream process-control formats instead of running an unscoped test.
-  const processCalls = source.match(/Get-Process\b[^\r\n|)}]*/g) || [];
-  if (!source.match(getProcess) || !source.match(getSnapshot) || !source.includes('$rootDir = Split-Path $PSScriptRoot') || !source.includes('$targetDir = $rootDir') || processCalls.some(call => !/^Get-Process -Name "winws(?:2)?"(?:, "winws2")? -ErrorAction SilentlyContinue\s*$/.test(call)) || /taskkill|Stop-Process\s+-(?:Name|InputObject)\b/i.test(source)) throw Error('Формат теста изменился: безопасный запуск этой версии пока не поддерживается.');
-  return source.replace('$rootDir = Split-Path $PSScriptRoot',() => '$rootDir = ' + quote(coreDir))
-    .replace('$targetDir = $rootDir',() => '$targetDir = ' + quote(strategiesDir))
-    .replace(getProcess,() => '(Get-Process -Name "' + path.basename(engineName,'.exe') + '" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq ' + executable + ' })')
-    .replace(getSnapshot,() => '(Get-CimInstance Win32_Process -Filter "Name=\'' + engineName + '\'" | Where-Object { $_.ExecutablePath -eq ' + executable + ' })');
+const https = require('node:https');
+
+// Fixed public endpoints from the standard Zapret test. Each attempt needs a fresh TLS connection.
+const hosts = ['discord.com', 'cdn.discordapp.com', 'www.youtube.com', 'i.ytimg.com'];
+const protocols = ['TLSv1.2', 'TLSv1.3'];
+
+function probe(hostname, protocol, signal) {
+  return new Promise(resolve => {
+    const request = https.request({
+      hostname, method: 'HEAD', agent: false, signal,
+      minVersion: protocol, maxVersion: protocol
+    }, response => {
+      response.resume();
+      finish(response.statusCode >= 200 && response.statusCode < 500);
+    });
+    const timer = setTimeout(() => finish(false), 4500);
+    function finish(ok) {
+      clearTimeout(timer);
+      request.destroy();
+      resolve(ok);
+    }
+    request.once('error', () => finish(false));
+    request.end();
+  });
 }
-module.exports = {scopeProtocolTest};
+
+async function measure(signal) {
+  const results = await Promise.all(hosts.flatMap(host => protocols.map(protocol => probe(host, protocol, signal))));
+  return results.filter(Boolean).length;
+}
+
+async function testStrategies({names, current, start, stop, alive, progress, log, signal, check = measure}) {
+  let best, lastError;
+  let bestScore = 0, started = 0;
+  for (const [index, name] of names.entries()) {
+    signal.throwIfAborted();
+    progress(index, names.length, name);
+    try {
+      const ids = await start(name);
+      started++;
+      signal.throwIfAborted();
+      const score = await check(signal);
+      if (!await alive(ids)) throw Error('Ядро остановилось во время проверки.');
+      log(name + ': ' + score + '/' + hosts.length * protocols.length);
+      if (score > bestScore || (score > 0 && score === bestScore && name === current)) {
+        best = name;
+        bestScore = score;
+      }
+    } catch (error) {
+      lastError = error.message;
+      log(name + ': ' + lastError);
+    } finally {
+      await stop();
+    }
+  }
+  signal.throwIfAborted();
+  if (!best) {
+    if (!started && lastError) throw Error('Не запустилась ни одна стратегия. ' + lastError);
+    throw Error('Нет успешных HTTPS-проверок Discord и YouTube. Выбор стратегии сохранён без изменений.');
+  }
+  return best;
+}
+
+module.exports = {testStrategies};

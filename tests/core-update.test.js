@@ -5,7 +5,6 @@ const os = require('os');
 const path = require('path');
 const vm = require('vm');
 const {inspectCore,findCoreRoot,buildHiddenStrategy,ENGINE_NAMES} = require('../src/core-layout');
-const {scopeProtocolTest} = require('../src/protocol-test');
 const {createReleaseClient} = require('../src/release-client');
 const {createCoreManifest,loadClubDeployment,prepareClubCore} = require('../src/club-deployment');
 
@@ -49,19 +48,11 @@ test('hidden Zapret 2 launcher keeps bin working directory and Lua setup with qu
   const source = '@echo off\r\ncd /d "%~dp0"\r\ncall service.bat status_zapret\r\ncall service.bat check_updates\r\ncall service.bat load_game_filter\r\ncall service.bat load_youtube_ws\r\nset "LUA=%~dp0lua\\"\r\ncd /d %BIN%\r\nstart "zapret" /min "%BIN%winws2.exe" %YoutubeWSOptions% ^\r\n--lua-init=@"%LUA%blobs.lua"';
   const result = buildHiddenStrategy(source,{coreDir:path.resolve('game disk/core')});
   assert(result.includes('cd /d "%BIN%"'));
-  assert(result.includes('start /b /wait "zapret"'));
+  assert(result.includes('"%BIN%winws2.exe" %YoutubeWSOptions%'));
+  assert(!result.includes('start "zapret"'));
   assert(result.includes('load_youtube_ws'));assert(result.includes('load_game_filter'));assert(result.includes('--lua-init='));
   assert(!/status_zapret|check_updates|tcp_enable/.test(result));assert(!result.includes('%~dp0'));
   assert(result.indexOf('chcp 65001') < result.indexOf('cd /d'));
-});
-
-test('Zapret 2 test readiness, stop and snapshot queries only see the owned executable',() => {
-  const source = '$rootDir = Split-Path $PSScriptRoot\n$targetDir = $rootDir\nif (Get-Process -Name "winws2" -ErrorAction SilentlyContinue) { }\nGet-Process -Name "winws", "winws2" -ErrorAction SilentlyContinue | Stop-Process -Force\nGet-CimInstance Win32_Process -Filter "Name=\'winws2.exe\'"';
-  const result = scopeProtocolTest(source,{coreDir:path.resolve("own core/O'Name"),strategiesDir:path.resolve('strategies'),engineName:'winws2.exe'});
-  assert.equal((result.match(/\$_\.Path -eq/g)||[]).length,2);
-  assert(result.includes('ExecutablePath -eq'));assert(result.includes("O''Name"));
-  assert(!result.includes('Get-Process -Name "winws",'));
-  assert.throws(() => scopeProtocolTest(source+'\nGet-Process -Name "other" | Stop-Process',{coreDir:'core',strategiesDir:'strategies',engineName:'winws2.exe'}),/Формат теста изменился/);
 });
 
 function updater(t,overrides = {}) {

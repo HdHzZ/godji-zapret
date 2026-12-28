@@ -1,97 +1,96 @@
-// Генератор иконки Godji в палитре интерфейса, без зависимостей.
-// Запуск: npm run icon  ->  создаёт assets/icon.ico (256x256)
-const fs = require('fs');
-const path = require('path');
-const zlib = require('zlib');
+const fs = require('node:fs');
+const path = require('node:path');
 
-const SIZE = 256;
+const root = path.join(__dirname, '..');
+const sizes = [16, 24, 32, 48, 64, 128, 256];
 
-// ---- CRC32 (для PNG-чанков) ----
-const crcTable = (() => {
-  const t = [];
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
-    t[n] = c >>> 0;
+function makeIco(images) {
+  const header = Buffer.alloc(6 + 16 * images.length);
+  header.writeUInt16LE(1, 2);
+  header.writeUInt16LE(images.length, 4);
+  let offset = header.length;
+  for (const [index, png] of images.entries()) {
+    const entry = 6 + 16 * index;
+    const size = sizes[index] % 256;
+    header.writeUInt8(size, entry);
+    header.writeUInt8(size, entry + 1);
+    header.writeUInt16LE(1, entry + 4);
+    header.writeUInt16LE(32, entry + 6);
+    header.writeUInt32LE(png.length, entry + 8);
+    header.writeUInt32LE(offset, entry + 12);
+    offset += png.length;
   }
-  return t;
-})();
-function crc32(buf) {
-  let c = 0xFFFFFFFF;
-  for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xFF] ^ (c >>> 8);
-  return (c ^ 0xFFFFFFFF) >>> 0;
-}
-function chunk(type, data) {
-  const len = Buffer.alloc(4); len.writeUInt32BE(data.length, 0);
-  const typeBuf = Buffer.from(type, 'ascii');
-  const crcBuf = Buffer.alloc(4); crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
-  return Buffer.concat([len, typeBuf, data, crcBuf]);
+  return Buffer.concat([header, ...images]);
 }
 
-// ---- PNG (RGBA) ----
-function makePng(rgba) {
-  const sig = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(SIZE, 0);
-  ihdr.writeUInt32BE(SIZE, 4);
-  ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0; // 8-bit RGBA
-  const rowLen = SIZE * 4;
-  const raw = Buffer.alloc((rowLen + 1) * SIZE);
-  for (let y = 0; y < SIZE; y++) {
-    raw[y * (rowLen + 1)] = 0; // filter: none
-    rgba.copy(raw, y * (rowLen + 1) + 1, y * rowLen, y * rowLen + rowLen);
-  }
-  const idat = zlib.deflateSync(raw, { level: 9 });
-  return Buffer.concat([sig, chunk('IHDR', ihdr), chunk('IDAT', idat), chunk('IEND', Buffer.alloc(0))]);
-}
-
-// ---- рисуем кольцо ----
-const rgba = Buffer.alloc(SIZE * SIZE * 4);
-const cx = SIZE / 2, cy = SIZE / 2;
-const R_OUT = 118, R_IN = 106;
-const lerp = (a, b, t) => a + (b - a) * t;
-const stops = [[130, 223, 201], [100, 178, 169], [79, 137, 139], [130, 223, 201]];
-
-for (let y = 0; y < SIZE; y++) {
-  for (let x = 0; x < SIZE; x++) {
-    const dx = x - cx + 0.5, dy = y - cy + 0.5;
-    const dist = Math.sqrt(dx * dx + dy * dy);
-    const idx = (y * SIZE + x) * 4;
-    let r = 0, g = 0, b = 0, a = 0;
-    if (dist <= R_OUT + 1 && dist >= R_IN - 1) {
-      const ang = (Math.atan2(dy, dx) / (2 * Math.PI) + 1) % 1; // 0..1
-      const seg = ang * 3; const i = Math.floor(seg); const t = seg - i;
-      const s0 = stops[i], s1 = stops[i + 1];
-      r = lerp(s0[0], s1[0], t); g = lerp(s0[1], s1[1], t); b = lerp(s0[2], s1[2], t); a = 255;
-      if (dist > R_OUT - 1) a = Math.round(255 * Math.max(0, R_OUT + 1 - dist));      // сглаживание внешнего края
-      if (dist < R_IN + 1) a = Math.round(Math.min(a, 255 * Math.max(0, dist - (R_IN - 1)))); // внутреннего
-    } else if (dist < R_IN - 1) {
-      r = 17; g = 22; b = 29; a = 255;
-      const arc = dy < -25 && Math.abs(dx) < 27 ? 0 : Math.max(0, Math.min(1, 6 - Math.abs(dist - 46)));
-      const stemDistance = Math.hypot(dx, dy - Math.max(-58, Math.min(-7, dy)));
-      const glyph = Math.max(arc, Math.max(0, Math.min(1, 6 - stemDistance)));
-      r = lerp(r, 166, glyph); g = lerp(g, 236, glyph); b = lerp(b, 217, glyph);
+async function renderIcon() {
+  const {app, BrowserWindow} = require('electron');
+  await app.whenReady();
+  const window = new BrowserWindow({show: false});
+  await window.loadURL('about:blank');
+  const mark = fs.readFileSync(path.join(root, 'src/renderer/brand/godji-mark.svg')).toString('base64');
+  const images = await window.webContents.executeJavaScript(`(async () => {
+    const mark = new Image();
+    mark.src = 'data:image/svg+xml;base64,${mark}';
+    await mark.decode();
+    return ${JSON.stringify(sizes)}.map(size => {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      ctx.scale(size / 256, size / 256);
+      const tile = ctx.createLinearGradient(0, 0, 256, 256);
+      tile.addColorStop(0, '#1b2342');
+      tile.addColorStop(1, '#080c17');
+      ctx.fillStyle = tile;
+      ctx.beginPath();
+      ctx.roundRect(6, 6, 244, 244, 54);
+      ctx.fill();
+      ctx.strokeStyle = '#5b6894';
+      ctx.lineWidth = 5;
+      ctx.stroke();
+      ctx.drawImage(mark, 17, 17, 222, 222);
+      return canvas.toDataURL('image/png').split(',')[1];
+    });
+  })()`);
+  const file = path.join(root, 'assets/icon.ico');
+  fs.writeFileSync(file, makeIco(images.map(image => Buffer.from(image, 'base64'))));
+  const badges = await window.webContents.executeJavaScript(`(async () => {
+    const mark = new Image();
+    mark.src = 'data:image/svg+xml;base64,${mark}';
+    await mark.decode();
+    const output = {};
+    for (const [state, color] of Object.entries({off:'#96a0b6',on:'#91b7ff',error:'#ffb86b'})) {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 32;
+      const context = canvas.getContext('2d');
+      context.drawImage(mark, -2, -2, 31, 31);
+      context.fillStyle = '#080c17';
+      context.beginPath();
+      context.arc(24, 24, 7, 0, Math.PI * 2);
+      context.fill();
+      context.fillStyle = color;
+      context.beginPath();
+      context.arc(24, 24, 4.5, 0, Math.PI * 2);
+      context.fill();
+      output[state] = canvas.toDataURL('image/png').split(',')[1];
     }
-    rgba[idx] = r; rgba[idx + 1] = g; rgba[idx + 2] = b; rgba[idx + 3] = a;
+    return output;
+  })()`);
+  for (const [state, png] of Object.entries(badges)) {
+    fs.writeFileSync(path.join(root, 'src/renderer/brand', `tray-${state}.png`), Buffer.from(png, 'base64'));
   }
+  console.log('Иконка GODJI создана:', file);
+  app.quit();
 }
 
-const png = makePng(rgba);
-
-// ---- ICO-контейнер (один PNG 256x256) ----
-const ico = Buffer.alloc(22);
-ico.writeUInt16LE(0, 0);          // reserved
-ico.writeUInt16LE(1, 2);          // type: icon
-ico.writeUInt16LE(1, 4);          // count
-ico[6] = 0; ico[7] = 0;           // width/height 0 => 256
-ico[8] = 0; ico[9] = 0;           // color count / reserved
-ico.writeUInt16LE(1, 10);         // planes
-ico.writeUInt16LE(32, 12);        // bit count
-ico.writeUInt32LE(png.length, 14);// bytes in resource
-ico.writeUInt32LE(22, 18);        // image offset
-
-const outDir = path.join(__dirname, '..', 'assets');
-if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
-const outPath = path.join(outDir, 'icon.ico');
-fs.writeFileSync(outPath, Buffer.concat([ico, png]));
-console.log('✅ Иконка создана:', outPath);
+if (process.versions.electron) {
+  renderIcon().catch(error => {
+    console.error(error.message);
+    require('electron').app.exit(1);
+  });
+} else {
+  const executable = require('electron');
+  const result = require('node:child_process').spawnSync(executable, [__filename], {stdio: 'inherit', windowsHide: true});
+  if (result.error) throw result.error;
+  process.exitCode = result.status ?? 1;
+}

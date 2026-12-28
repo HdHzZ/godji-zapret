@@ -1,6 +1,13 @@
 <!DOCTYPE html>
 <html lang="ru">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Godji Zapret</title><link rel="stylesheet" href="styles.css"></head>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Godji Zapret</title>
+    <script src="theme.js"></script>
+    <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet" href="light-theme.css">
+</head>
 <body>
 <svg class="icon-library" aria-hidden="true"><defs>
 <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v8M7 5.7a8 8 0 1 0 10 0"/></symbol>
@@ -12,20 +19,33 @@
 <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
 <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
 </defs></svg>
-<header class="titlebar"><div class="brand"><span class="brand-mark">G</span><span>Godji<span class="brand-secondary">Zapret</span></span></div><div class="window-controls"><button class="minimize-btn" id="minimizeBtn" aria-label="Свернуть">−</button><button class="close-btn" id="closeBtn" aria-label="Закрыть">×</button></div></header>
-<main class="app-window" id="homeView">
-    <section class="connection-heading"><div class="eyebrow">Подключение</div><h1 id="statusText" role="status" aria-live="polite">Готово к подключению</h1><p id="connectionHint">Запустите Zapret и Telegram одним нажатием.</p></section>
-    <div class="button-container" id="buttonContainer">
-        <div class="glow-outer" aria-hidden="true"></div>
-        <svg class="energy-tracks" viewBox="0 0 280 280" aria-hidden="true"><circle class="track-base" cx="140" cy="140" r="115"/><g class="track-orbit"><circle class="track-arc" cx="140" cy="140" r="115"/><circle class="orbit-node" cx="140" cy="25" r="3"/></g><circle class="track-inner" cx="140" cy="140" r="101"/></svg>
-        <button class="power-btn" id="powerBtn" aria-label="Включить защиту" aria-pressed="false" aria-busy="false"><svg class="power-icon icon" aria-hidden="true"><use href="#i-power"/></svg><span id="powerLabel">Подключить</span></button>
+<header class="titlebar">
+    <div class="brand">
+        <span class="brand-logo">
+            <img class="brand-logo-dark" src="brand/logo-on-dark.webp" alt="GODJI">
+            <img class="brand-logo-light" src="brand/logo-on-light.webp" alt="GODJI">
+        </span>
+        <span class="brand-secondary">Zapret</span>
     </div>
-    <section class="component-grid" aria-label="Состояние компонентов">
-        <div class="component-card" id="zapretCard" data-state="off"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><div><h2>Zapret</h2><p id="zapretSummary">Отключён</p></div><span class="state-dot" aria-hidden="true"></span></div>
-        <div class="component-card" id="telegramCard" data-state="off"><svg class="icon" aria-hidden="true"><use href="#i-telegram"/></svg><div><h2>Telegram</h2><p id="telegramSummary" role="status">Отключён</p></div><span class="state-dot" aria-hidden="true"></span></div>
+    <div class="window-controls"><button class="minimize-btn" id="minimizeBtn" aria-label="Свернуть">−</button><button class="close-btn" id="closeBtn" aria-label="Скрыть в трей" title="Скрыть в трей">×</button></div>
+</header>
+<main class="app-window" id="homeView">
+    <section class="connection-panel" aria-labelledby="statusText">
+        <div class="button-container" id="buttonContainer" data-state="off">
+            <div class="power-halo" aria-hidden="true"></div>
+            <div class="power-track" aria-hidden="true"></div>
+            <div class="power-orbit" aria-hidden="true"></div>
+            <button class="power-btn" id="powerBtn" type="button" aria-pressed="false" aria-busy="false">
+                <svg class="power-icon icon" aria-hidden="true"><use href="#i-power"/></svg>
+                <span id="powerLabel">Включить</span>
+            </button>
+        </div>
+        <div class="connection-heading">
+            <h1 id="statusText" role="status" aria-live="polite" data-state="off">Выключено</h1>
+            <p id="connectionHint" hidden></p>
+        </div>
     </section>
-    <button class="settings-entry" id="adminBtn" aria-controls="adminPanel" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span>Настройки и управление</span><svg class="icon chevron" aria-hidden="true"><use href="#i-chevron"/></svg></button>
-    <footer class="home-footer"><span id="deploymentLabel">Локально на вашем компьютере</span><span class="app-version">Godji</span></footer>
+    <button class="settings-entry" id="adminBtn" type="button" aria-controls="adminPanel" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span>Настройки</span></button>
 </main>
 <section class="admin-panel" id="adminPanel" aria-label="Настройки" aria-hidden="true" inert>
     <div class="settings-header"><button class="back-btn" id="closeAdminBtn"><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg><span>Назад</span></button><h2>Настройки</h2><span class="header-spacer"></span></div>
@@ -35,6 +55,13 @@
         <button role="tab" id="tab-updates" data-tab="updates" aria-selected="false" aria-controls="page-updates" tabindex="-1">Обновления</button>
         <button role="tab" id="tab-tools" data-tab="tools" aria-selected="false" aria-controls="page-tools" tabindex="-1">Проверки</button>
     </nav>
+    <div class="theme-bar">
+        <span id="themeLabel">Тема</span>
+        <div class="theme-options" role="group" aria-labelledby="themeLabel">
+            <label class="theme-option"><input type="radio" name="theme" value="dark" checked><span>Тёмная</span></label>
+            <label class="theme-option"><input type="radio" name="theme" value="light"><span>Светлая</span></label>
+        </div>
+    </div>
     <div class="test-progress-container" id="testProgressContainer" style="display:none;" role="status"><div class="test-progress-bar"><div class="test-progress-fill" id="testProgressFill"></div></div><div class="test-progress-text" id="testProgressText">0%</div></div>
     <div class="admin-panel-content">
         <section class="tab-page" role="tabpanel" id="page-telegram" aria-labelledby="tab-telegram">
@@ -48,6 +75,14 @@
             <div class="page-heading"><h3>Параметры Zapret</h3><p>Изменения фильтров применяются после переподключения.</p></div>
             <div id="adminSettings">
                 <div class="settings-section"><h4>Стратегия обхода</h4><div class="strategy-row"><select class="strategy-select" id="strategySelect" aria-label="Стратегия обхода"></select><button class="mini-btn primary-btn" id="applyStrategy">Применить</button></div><p class="current-strategy" id="currentStrategy">Текущая: —</p></div>
+                <form class="settings-section" id="startupForm" hidden>
+                    <h4>Запуск и фоновой режим</h4>
+                    <label class="startup-option"><input id="runAtLogin" type="checkbox"><span>Запускать при входе в Windows</span></label>
+                    <label class="startup-option"><input id="startHidden" type="checkbox"><span>Запускать свёрнутым в трей</span></label>
+                    <label class="startup-option"><input id="autoConnect" type="checkbox"><span>Подключаться автоматически</span></label>
+                    <p class="field-hint" id="startupHint">Сворачивание применяется при входе в Windows. Автоподключение использует выбранную стратегию.</p>
+                    <button class="admin-action-btn primary-btn" id="saveStartup" type="submit"><span>Сохранить параметры запуска</span></button>
+                </form>
                 <div class="settings-section"><h4>Игровой трафик</h4><p class="field-hint">Какие игровые соединения обрабатывать.</p><div class="seg" id="gameSeg" aria-label="Игровой трафик"><button class="seg-btn" data-mode="disabled">Выкл.</button><button class="seg-btn" data-mode="all">Весь</button><button class="seg-btn" data-mode="tcp">TCP</button><button class="seg-btn" data-mode="udp">UDP</button></div></div>
                 <div class="settings-section"><h4>Фильтр IPSet</h4><div class="seg" id="ipsetSeg" aria-label="Режим IPSet"><button class="seg-btn" data-mode="loaded">По списку</button><button class="seg-btn" data-mode="none">Отключён</button><button class="seg-btn" data-mode="any">Любой IP</button></div><button class="mini-btn wide" id="updateIpsetBtn">Обновить список адресов</button></div>
             </div>
@@ -60,6 +95,10 @@
         </section>
         <section class="tab-page" role="tabpanel" id="page-tools" aria-labelledby="tab-tools" hidden>
             <div class="page-heading"><h3>Проверки и диагностика</h3><p>Если подключение работает нестабильно.</p></div>
+            <div class="component-grid" aria-label="Состояние компонентов">
+                <div class="component-card" id="zapretCard" data-state="off"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><div><h4>Zapret</h4><p id="zapretSummary">Отключён</p></div><span class="state-dot" aria-hidden="true"></span></div>
+                <div class="component-card" id="telegramCard" data-state="off"><svg class="icon" aria-hidden="true"><use href="#i-telegram"/></svg><div><h4>Telegram</h4><p id="telegramSummary" role="status">Отключён</p></div><span class="state-dot" aria-hidden="true"></span></div>
+            </div>
             <div class="settings-section" id="automationSection" hidden>
                 <h4>Доступ для ИИ и CLI</h4>
                 <p class="field-hint" id="automationState" role="status">Сессия выключена</p>
@@ -75,10 +114,14 @@
                 </div>
             </div>
             <div class="settings-section"><h4>Состояние системы</h4><p class="field-hint">Проверка служб и возможных конфликтов.</p><button class="admin-action-btn" id="diagBtn"><span>Запустить диагностику</span></button><div class="diag-list" id="diagResults"></div></div>
-            <div class="settings-section"><h4>Подбор стратегии</h4><p class="field-hint">Тест может занять несколько минут.</p><button class="admin-action-btn" id="testBtn"><span>Протестировать стратегии</span></button></div>
+            <div class="settings-section"><h4>Подбор стратегии</h4><p class="field-hint">Проверяем доступ к Discord и YouTube по HTTPS. Zapret будет переключаться между стратегиями несколько минут.</p><button class="admin-action-btn" id="testBtn"><span>Протестировать стратегии</span></button></div>
             <details class="settings-section advanced-section"><summary>Дополнительные действия<svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></summary><div class="advanced-content"><button class="mini-btn wide" id="updateHostsBtn">Проверить hosts</button><button class="mini-btn wide" id="scanServicesBtn">Проверить конфликты служб</button><div class="service-list" id="serviceList"></div><button class="mini-btn wide danger-btn" id="removeFoundBtn" style="display:none;">Удалить свои службы</button><button class="mini-btn wide danger-btn" id="removeServiceBtn">Остановить своё ядро и службу</button></div></details>
         </section>
     </div>
+    <footer class="settings-footer">
+        <div class="footer-info"><span id="profileLabel">Профиль: general.bat</span><span id="deploymentLabel">Локальный режим</span></div>
+        <button class="exit-entry" id="exitBtn" type="button" title="Остановить подключение и закрыть Godji">Выход</button>
+    </footer>
 </section>
 <button class="notice" id="notice" role="status" aria-label="Закрыть уведомление" hidden></button>
 <script src="activity-poller.js"></script><script src="script.js"></script>
